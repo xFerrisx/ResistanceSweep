@@ -1,0 +1,717 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Resistance Sweep Monitor</title>
+  <style>
+    :root {
+      --bg: #080c11;
+      --panel: #101721;
+      --panel-2: #0c131b;
+      --border: #1e2a38;
+      --border-soft: #182432;
+      --text: #dbe7f3;
+      --muted: #7f93a8;
+      --dim: #53677c;
+      --green: #34d399;
+      --red: #f87171;
+      --amber: #fbbf24;
+      --blue: #60a5fa;
+      --violet: #a78bfa;
+      --mono: "Cascadia Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(1200px 600px at 15% -10%, #0e2230 0%, transparent 55%),
+        radial-gradient(900px 500px at 95% 0%, #191431 0%, transparent 45%),
+        var(--bg);
+      color: var(--text);
+      font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 14px;
+      min-height: 100vh;
+    }
+    .shell { max-width: 1500px; margin: 0 auto; padding: 18px 22px 46px; }
+    header {
+      position: sticky; top: 0; z-index: 20;
+      display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
+      padding: 14px 18px; margin-bottom: 18px;
+      background: rgba(8, 12, 17, .86);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      backdrop-filter: blur(14px);
+      box-shadow: 0 12px 44px rgba(0, 0, 0, .35);
+    }
+    .brand { display: flex; align-items: baseline; gap: 9px; font-weight: 800; letter-spacing: .9px; }
+    .brand .mark { color: var(--green); font-size: 18px; line-height: 1; }
+    .brand .sub { color: var(--dim); font-size: 10px; font-weight: 600; letter-spacing: 1.5px; }
+    .badges { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 800;
+      letter-spacing: .65px; border: 1px solid transparent; white-space: nowrap;
+    }
+    .badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+    .badge.running { color: var(--green); background: rgba(52, 211, 153, .10); border-color: rgba(52, 211, 153, .28); }
+    .badge.stale { color: var(--amber); background: rgba(251, 191, 36, .09); border-color: rgba(251, 191, 36, .3); }
+    .badge.stopped { color: var(--red); background: rgba(248, 113, 113, .08); border-color: rgba(248, 113, 113, .27); }
+    .badge.demo { color: var(--blue); background: rgba(96, 165, 250, .08); border-color: rgba(96, 165, 250, .28); }
+    .badge.live { color: var(--red); background: rgba(248, 113, 113, .08); border-color: rgba(248, 113, 113, .3); }
+    .badge.backtest { color: var(--violet); background: rgba(167, 139, 250, .08); border-color: rgba(167, 139, 250, .3); }
+    .countdown {
+      font-family: var(--mono); font-size: 12px; color: var(--muted);
+      padding: 5px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--panel-2); white-space: nowrap;
+    }
+    .countdown strong { color: var(--text); font-weight: 700; }
+    .controls { display: flex; align-items: center; gap: 10px; }
+    .controls label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+    .controls input[type="checkbox"] { accent-color: var(--green); }
+    button {
+      font: inherit; color: var(--text); background: #162130; border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 11px; cursor: pointer; transition: .15s ease;
+    }
+    button:hover { border-color: #33506a; background: #1a2939; }
+    button.active { border-color: rgba(52, 211, 153, .5); color: var(--green); background: rgba(52, 211, 153, .08); }
+    button:disabled { opacity: .35; cursor: default; }
+    .muted { color: var(--muted); }
+    .dim { color: var(--dim); }
+    .hidden { display: none !important; }
+    .banner {
+      margin-bottom: 16px; padding: 10px 14px; border-radius: 10px;
+      color: var(--amber); background: rgba(251, 191, 36, .07);
+      border: 1px solid rgba(251, 191, 36, .25); font-family: var(--mono); font-size: 12px;
+    }
+    .kpis {
+      display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 12px; margin-bottom: 16px;
+    }
+    .kpi {
+      position: relative; overflow: hidden;
+      background: linear-gradient(180deg, #111a25, #0d141d);
+      border: 1px solid var(--border); border-radius: 12px; padding: 14px 15px;
+    }
+    .kpi::after { content: ""; position: absolute; inset: 0 0 auto 0; height: 2px; background: var(--border); }
+    .kpi.green::after { background: linear-gradient(90deg, transparent, var(--green), transparent); }
+    .kpi.red::after { background: linear-gradient(90deg, transparent, var(--red), transparent); }
+    .kpi.blue::after { background: linear-gradient(90deg, transparent, var(--blue), transparent); }
+    .kpi .label { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 1.2px; font-weight: 700; }
+    .kpi .value { margin-top: 8px; font-family: var(--mono); font-size: 21px; font-weight: 700; letter-spacing: -.5px; }
+    .kpi .sub { margin-top: 5px; font-family: var(--mono); font-size: 11px; color: var(--dim); }
+    .kpi .value.positive { color: var(--green); }
+    .kpi .value.negative { color: var(--red); }
+    .dd-track { height: 5px; border-radius: 999px; background: #1b2735; margin-top: 8px; overflow: hidden; }
+    .dd-fill { height: 100%; width: 0%; background: var(--green); border-radius: 999px; transition: width .3s ease, background .3s ease; }
+    .layout { display: grid; grid-template-columns: 1.05fr 1fr; gap: 16px; align-items: start; }
+    .panel {
+      background: linear-gradient(180deg, rgba(17, 26, 37, .93), rgba(12, 19, 27, .93));
+      border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
+    }
+    .panel-head {
+      padding: 13px 16px; border-bottom: 1px solid var(--border-soft);
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    }
+    .panel-head h2 { margin: 0; font-size: 12px; letter-spacing: 1.25px; text-transform: uppercase; color: var(--muted); }
+    .panel-head .spacer { flex: 1; }
+    .panel-body { padding: 14px 16px; }
+    .symbol-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
+    .symbol-card {
+      background: var(--panel-2); border: 1px solid var(--border-soft);
+      border-radius: 11px; padding: 13px 14px;
+    }
+    .symbol-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .symbol-name { font-weight: 800; letter-spacing: .4px; }
+    .symbol-base { color: var(--muted); font-family: var(--mono); font-size: 10px; }
+    .outcome {
+      font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: .7px;
+      border-radius: 999px; padding: 4px 8px; border: 1px solid var(--border);
+      color: var(--muted); background: #0b121a; white-space: nowrap;
+    }
+    .outcome.signal { color: var(--green); border-color: rgba(52, 211, 153, .35); background: rgba(52, 211, 153, .07); }
+    .outcome.warn { color: var(--amber); border-color: rgba(251, 191, 36, .3); background: rgba(251, 191, 36, .06); }
+    .sym-meta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 7px; font-family: var(--mono); font-size: 10px; color: var(--dim); }
+    .position-box { margin-top: 10px; border-top: 1px solid var(--border-soft); padding-top: 9px; }
+    .pos-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px 10px; }
+    .pos-item { min-width: 0; }
+    .pos-item .k { display: block; font-size: 9px; color: var(--dim); letter-spacing: .8px; text-transform: uppercase; }
+    .pos-item .v { display: block; margin-top: 2px; font-family: var(--mono); font-size: 11px; color: var(--text); overflow: hidden; text-overflow: ellipsis; }
+    .pos-item .v.up { color: var(--green); }
+    .pos-item .v.down { color: var(--red); }
+    .orders { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 5px; }
+    .order-chip {
+      font-family: var(--mono); font-size: 9px; color: var(--muted);
+      border: 1px solid var(--border-soft); background: #0a1118;
+      padding: 3px 6px; border-radius: 5px;
+    }
+    .event-panel .panel-body { padding: 0; }
+    .filters { display: flex; gap: 5px; flex-wrap: wrap; }
+    .filters button { font-size: 10px; padding: 5px 8px; letter-spacing: .4px; }
+    .log-wrap { max-height: 560px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; }
+    th {
+      position: sticky; top: 0; z-index: 1; background: #0d151e;
+      text-align: left; color: var(--dim); font-size: 9px; letter-spacing: 1px;
+      text-transform: uppercase; padding: 9px 12px; border-bottom: 1px solid var(--border-soft);
+    }
+    td { padding: 8px 12px; border-bottom: 1px solid #131e2a; vertical-align: top; }
+    tr:hover td { background: rgba(255, 255, 255, .018); }
+    .log-time { font-family: var(--mono); font-size: 10px; color: var(--dim); white-space: nowrap; }
+    .log-type { font-family: var(--mono); font-size: 10px; white-space: nowrap; }
+    .log-detail { font-size: 12px; color: #b9c9d9; line-height: 1.45; }
+    .log-detail .sym { color: var(--blue); font-family: var(--mono); font-size: 10px; }
+    .log-detail .why { color: var(--muted); }
+    .level-INFO .log-type { color: var(--blue); }
+    .level-WARNING .log-type { color: var(--amber); }
+    .level-ERROR .log-type, .level-CRITICAL .log-type { color: var(--red); }
+    .level-DEBUG .log-type { color: var(--dim); }
+    .empty { padding: 22px 16px; color: var(--dim); font-family: var(--mono); font-size: 12px; text-align: center; }
+    .reports { margin-top: 16px; }
+    .report-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; width: 100%; }
+    select {
+      font: inherit; font-size: 12px; color: var(--text); background: #0c141d;
+      border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; min-width: 280px; max-width: 100%;
+    }
+    .report-view {
+      margin: 0; padding: 16px; max-height: 520px; overflow: auto;
+      font-family: var(--mono); font-size: 11px; line-height: 1.6;
+      color: #b9c9d9; background: #090f15; white-space: pre-wrap; word-break: break-word;
+    }
+    footer { margin-top: 18px; color: var(--dim); font-size: 10px; font-family: var(--mono); display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    @media (max-width: 1100px) {
+      .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .layout { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 680px) {
+      .shell { padding: 10px 12px 34px; }
+      header { padding: 12px; gap: 10px; }
+      .badges { margin-left: 0; }
+      .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .controls { width: 100%; flex-wrap: wrap; }
+      select { min-width: 100%; }
+      .pos-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="brand">
+      <span class="mark">◆</span>
+      <span>RESISTANCE SWEEP</span>
+      <span class="sub">LOCAL MONITOR</span>
+    </div>
+    <div class="badges">
+      <span id="statusBadge" class="badge stopped">STOPPED</span>
+      <span id="modeBadge" class="badge backtest">BACKTEST</span>
+      <span class="countdown">next 15m in <strong id="countdown">--:--</strong></span>
+    </div>
+    <div class="controls">
+      <label><input id="autoRefresh" type="checkbox" checked /> Auto 4s</label>
+      <button id="refreshBtn" type="button">Refresh</button>
+      <span id="lastUpdated" class="dim" style="font-family:var(--mono);font-size:10px;">—</span>
+    </div>
+  </header>
+
+  <div id="errorBanner" class="banner hidden"></div>
+
+  <section class="kpis">
+    <div class="kpi blue">
+      <div class="label">Account Equity</div>
+      <div id="equity" class="value">$0.00</div>
+      <div id="equitySub" class="sub">USDT</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Available Balance</div>
+      <div id="available" class="value">$0.00</div>
+      <div class="sub">free USDT</div>
+    </div>
+    <div class="kpi" id="pnlCard">
+      <div class="label">Net PnL · 24h</div>
+      <div id="netPnl" class="value">$0.00</div>
+      <div id="netPnlSub" class="sub">0.00% · daily</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Win Rate</div>
+      <div id="winRate" class="value">0.00%</div>
+      <div class="sub">closed trades</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Open Positions</div>
+      <div id="positions" class="value">0 / 2</div>
+      <div id="positionsSub" class="sub">max concurrent shorts</div>
+    </div>
+    <div class="kpi" id="ddCard">
+      <div class="label">Daily Drawdown</div>
+      <div id="drawdown" class="value">0.00%</div>
+      <div id="drawdownSub" class="sub">limit 3.00%</div>
+      <div class="dd-track"><div id="ddFill" class="dd-fill"></div></div>
+    </div>
+  </section>
+
+  <div class="layout">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Symbol Watchlist</h2>
+        <span class="spacer"></span>
+        <span id="symbolCount" class="dim" style="font-family:var(--mono);font-size:10px;">0 symbols</span>
+      </div>
+      <div class="panel-body">
+        <div id="symbolGrid" class="symbol-grid">
+          <div class="empty">Loading symbols…</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel event-panel">
+      <div class="panel-head">
+        <h2>Live Event Feed</h2>
+        <span class="spacer"></span>
+        <div class="filters" id="filters">
+          <button type="button" data-filter="ALL" class="active">ALL</button>
+          <button type="button" data-filter="SIGNALS">SIGNALS</button>
+          <button type="button" data-filter="TRADES">TRADES</button>
+          <button type="button" data-filter="WARNINGS">WARNINGS/ERRORS</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="log-wrap">
+          <table>
+            <thead><tr><th style="width:82px;">Time</th><th style="width:115px;">Type</th><th>Detail</th></tr></thead>
+            <tbody id="logBody"><tr><td colspan="3" class="empty">Loading events…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel reports">
+    <div class="panel-head">
+      <h2>Recent Reports</h2>
+      <span class="spacer"></span>
+      <div class="report-controls">
+        <select id="reportSelect"><option value="">No reports yet</option></select>
+        <button id="mdBtn" type="button" disabled>Markdown</button>
+        <button id="jsonBtn" type="button" disabled>JSON</button>
+      </div>
+    </div>
+    <pre id="reportView" class="report-view">No report selected.</pre>
+  </section>
+
+  <footer>
+    <span>Read-only local dashboard · state/log/report files are never modified</span>
+    <span id="footerMode">—</span>
+  </footer>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const state = {
+    status: null,
+    logs: [],
+    reports: [],
+    filter: "ALL",
+    auto: true,
+    countdownTarget: null,
+    selectedReport: null,
+    reportFormat: "md",
+    reportLoaded: false,
+    busy: false,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[ch]));
+
+  const money = (value) => {
+    const n = Number(value || 0);
+    return (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString(undefined, {
+      minimumFractionDigits: 2, maximumFractionDigits: 2,
+    });
+  };
+  const pct = (value, digits = 2) => `${Number(value || 0).toFixed(digits)}%`;
+  const signedPct = (value, digits = 2) => {
+    const n = Number(value || 0);
+    return `${n >= 0 ? "+" : ""}${n.toFixed(digits)}%`;
+  };
+  const shortTime = (value) => {
+    if (!value) return "—";
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return String(value);
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  };
+  const shortDateTime = (value) => {
+    if (!value) return "—";
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return String(value);
+    return d.toLocaleString([], {
+      month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit",
+    });
+  };
+  const duration = (seconds) => {
+    if (seconds === null || seconds === undefined) return "—";
+    const s = Math.max(0, Math.floor(seconds));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    if (h) return `${h}h ${m}m`;
+    if (m) return `${m}m ${sec}s`;
+    return `${sec}s`;
+  };
+  const amount = (value) => {
+    const n = Number(value || 0);
+    return n === 0 ? "0" : n.toLocaleString(undefined, { maximumFractionDigits: 8 });
+  };
+
+  const outcomeLabels = {
+    signal: "SIGNAL TRIGGERED",
+    rejected_htf: "1H EMA FILTER",
+    no_swing: "NO SWING HIGH",
+    rejected_sweep: "NO VALID SWEEP",
+    failed_suppression: "SUPPRESSION FAILED",
+    failed_confirmation: "CONFIRMATION FAILED",
+    invalid_atr: "INVALID ATR",
+    invalid_stop: "INVALID STOP",
+    insufficient_data: "INSUFFICIENT DATA",
+  };
+  const outcomeClass = (outcome) => {
+    if (outcome === "signal") return "signal";
+    if (["rejected_htf", "failed_suppression", "failed_confirmation", "invalid_atr", "invalid_stop"].includes(outcome)) return "warn";
+    return "";
+  };
+
+  const eventLabels = {
+    scan_cycle: "SCAN",
+    signal_evaluated: "EVALUATION",
+    entry_blocked: "BLOCKED",
+    limit_timeout: "ORDER TIMEOUT",
+    entry_submitting: "ENTRY SUBMIT",
+    entry_executed: "ENTRY FILL",
+    entry: "ENTRY OPENED",
+    tp1: "TP1 FILLED",
+    tp2: "TP2 FILLED",
+    stop_out: "STOP OUT",
+    breakeven_stop: "BREAKEVEN STOP",
+    trade_closed: "TRADE CLOSED",
+    position_closed: "POSITION CLOSED",
+    loss_cooldown: "LOSS COOLDOWN",
+    kill_switch: "KILL SWITCH",
+    margin_mode_warning: "MARGIN WARNING",
+    margin_mode_uta_unsupported: "MARGIN WARNING",
+    position_mode_check_failed: "POSITION MODE",
+    position_mode_api_unsupported: "POSITION MODE",
+    position_mode_verified_from_positions: "POSITION MODE",
+    position_mode_verified: "POSITION MODE",
+    position_mode_unverified_no_positions: "POSITION MODE",
+    report_generated: "REPORT",
+    report: "REPORT",
+    entry_not_filled: "ENTRY MISSED",
+    risk_warning: "RISK",
+    startup: "STARTUP",
+    shutdown: "SHUTDOWN",
+    error: "ERROR",
+  };
+
+  const signalEvents = new Set([
+    "scan_cycle", "signal_evaluated", "entry_blocked", "limit_timeout",
+    "entry_submitting", "entry_not_filled", "signal_skipped_existing_position",
+    "signal_skipped_exchange_position", "stale_signal_skipped",
+  ]);
+  const tradeEvents = new Set([
+    "entry", "entry_executed", "tp1", "tp2", "stop_out", "breakeven_stop",
+    "trade_closed", "position_closed", "loss_cooldown",
+  ]);
+  const warnLevels = new Set(["WARNING", "ERROR", "CRITICAL"]);
+
+  const isWarning = (event) => warnLevels.has(String(event.level || "").toUpperCase()) ||
+    /(_failed|_error|_warning|error)$/i.test(String(event.event || ""));
+
+  function eventGroup(event) {
+    const name = String(event.event || "");
+    if (tradeEvents.has(name)) return "TRADES";
+    if (signalEvents.has(name)) return "SIGNALS";
+    if (isWarning(event)) return "WARNINGS";
+    return "SYSTEM";
+  }
+
+  function eventDetail(event) {
+    const bits = [];
+    if (event.symbol) bits.push(`<span class="sym">${esc(event.symbol)}</span>`);
+    if (event.message) bits.push(`<span>${esc(event.message)}</span>`);
+    const why = [];
+    if (event.outcome) why.push(`outcome=${event.outcome}`);
+    if (event.reason) why.push(`reason=${event.reason}`);
+    if (event.qty !== undefined) why.push(`qty=${amount(event.qty)}`);
+    if (event.price !== undefined) why.push(`price=${amount(event.price)}`);
+    if (event.entry_price !== undefined) why.push(`entry=${amount(event.entry_price)}`);
+    if (event.limit_price !== undefined) why.push(`limit=${amount(event.limit_price)}`);
+    if (event.stop_price !== undefined) why.push(`stop=${amount(event.stop_price)}`);
+    if (event.error) why.push(`error=${event.error}`);
+    if (why.length) bits.push(`<span class="why">${esc(why.join(" · "))}</span>`);
+    return bits.join(" ") || '<span class="why">—</span>';
+  }
+
+  function renderLogs() {
+    const body = $("logBody");
+    const rows = state.logs
+      .filter((event) => state.filter === "ALL" || eventGroup(event) === state.filter)
+      .slice()
+      .reverse();
+    if (!rows.length) {
+      body.innerHTML = `<tr><td colspan="3" class="empty">No events for this filter yet.</td></tr>`;
+      return;
+    }
+    body.innerHTML = rows.map((event) => {
+      const level = String(event.level || "INFO").toUpperCase();
+      return `<tr class="level-${esc(level)}">
+        <td class="log-time">${esc(shortTime(event.ts))}</td>
+        <td class="log-type">${esc(eventLabels[event.event] || event.event || "EVENT")}</td>
+        <td class="log-detail">${eventDetail(event)}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  function renderKpis(status) {
+    const account = status.account || {};
+    const daily = status.daily || {};
+    const risk = status.risk || {};
+    const positions = status.positions || {};
+    $("equity").textContent = money(account.equity);
+    $("equitySub").textContent = `${money(account.available)} available`;
+    $("available").textContent = money(account.available);
+    const net = Number(daily.net_pnl || 0);
+    $("netPnl").textContent = money(net);
+    $("netPnl").className = "value " + (net >= 0 ? "positive" : "negative");
+    $("netPnlSub").textContent = `${signedPct(daily.net_pnl_pct)} · daily`;
+    $("winRate").textContent = pct(status.win_rate_pct);
+    $("positions").textContent = `${positions.open_count ?? 0} / ${positions.max ?? risk.max_concurrent_shorts ?? 0}`;
+    $("positionsSub").textContent = `${status.pending_orders ? status.pending_orders.length : 0} tracked orders`;
+    const dd = Number(daily.drawdown_pct || 0);
+    const limit = Number(daily.limit_pct || (risk.daily_drawdown_limit_pct || 3));
+    $("drawdown").textContent = `${dd.toFixed(2)}%`;
+    $("drawdown").className = "value " + (Math.abs(dd) >= limit * 0.66 ? "negative" : "");
+    $("drawdownSub").textContent = `limit ${limit.toFixed(2)}%`;
+    const pctUsed = limit > 0 ? Math.min(100, Math.abs(dd) / limit * 100) : 0;
+    $("ddFill").style.width = `${pctUsed}%`;
+    $("ddFill").style.background = pctUsed >= 100 ? "var(--red)" : pctUsed >= 66 ? "var(--amber)" : "var(--green)";
+  }
+
+  function renderSymbols(status) {
+    const items = status.symbols || [];
+    $("symbolCount").textContent = `${items.length} symbols`;
+    $("symbolGrid").innerHTML = items.map((item) => {
+      const pos = item.position;
+      const outcome = item.latest_outcome;
+      const outcomeText = outcomeLabels[outcome] || (outcome ? outcome.replaceAll("_", " ") : "AWAITING 15M CLOSE");
+      const outcomeCls = outcomeClass(outcome);
+      const posHtml = pos ? `
+        <div class="position-box">
+          <div class="pos-grid">
+            <div class="pos-item"><span class="k">Entry</span><span class="v">${amount(pos.entry_price)}</span></div>
+            <div class="pos-item"><span class="k">Stop</span><span class="v">${amount(pos.stop_price)}</span></div>
+            <div class="pos-item"><span class="k">Qty</span><span class="v">${amount(pos.remaining_qty)} / ${amount(pos.qty)}</span></div>
+            <div class="pos-item"><span class="k">TP1</span><span class="v">${amount(pos.tp1_price)}${pos.tp1_hit ? " ✓" : ""}</span></div>
+            <div class="pos-item"><span class="k">TP2</span><span class="v">${amount(pos.tp2_price)}</span></div>
+            <div class="pos-item"><span class="k">Unrealized</span><span class="v ${pos.unrealized_pnl >= 0 ? "up" : "down"}">${money(pos.unrealized_pnl)}</span></div>
+          </div>
+          <div class="orders">${(pos.orders || []).map((order) =>
+            `<span class="order-chip">${esc(order.kind)} @ ${amount(order.price)}</span>`
+          ).join("") || '<span class="order-chip">no protective ids</span>'}</div>
+        </div>` : `<div class="position-box"><span class="dim" style="font-family:var(--mono);font-size:11px;">Flat — no active position</span></div>`;
+      return `<div class="symbol-card">
+        <div class="symbol-top">
+          <div>
+            <div class="symbol-name">${esc(item.base || item.symbol)}</div>
+            <div class="symbol-base">${esc(item.symbol)}</div>
+          </div>
+          <span class="outcome ${outcomeCls}">${esc(outcomeText)}</span>
+        </div>
+        <div class="sym-meta">
+          <span>candle ${esc(shortDateTime(item.latest_candle))}</span>
+          <span>${item.latest_event_at ? esc(shortTime(item.latest_event_at)) : "no evaluation yet"}</span>
+        </div>
+        ${posHtml}
+      </div>`;
+    }).join("") || `<div class="empty">No configured symbols.</div>`;
+  }
+
+  function renderHeader(status) {
+    const statusName = String(status.status || "STOPPED").toUpperCase();
+    const statusBadge = $("statusBadge");
+    statusBadge.textContent = statusName;
+    statusBadge.className = "badge " + statusName.toLowerCase();
+    const mode = String(status.mode || status.mode_label || "unknown").toUpperCase();
+    const modeBadge = $("modeBadge");
+    modeBadge.textContent = mode;
+    modeBadge.className = "badge " + (mode.toLowerCase() === "demo" ? "demo" : mode.toLowerCase() === "live" ? "live" : "backtest");
+    $("footerMode").textContent = `${mode} · heartbeat ${status.heartbeat ? shortTime(status.heartbeat) : "—"}`;
+    if (status.next_candle_close) {
+      state.countdownTarget = new Date(status.next_candle_close);
+    }
+  }
+
+  function renderReports() {
+    const select = $("reportSelect");
+    const previous = state.selectedReport;
+    if (!state.reports.length) {
+      select.innerHTML = `<option value="">No reports yet</option>`;
+      $("mdBtn").disabled = true;
+      $("jsonBtn").disabled = true;
+      $("reportView").textContent = "No generated reports found in the reports directory.";
+      return;
+    }
+    select.innerHTML = state.reports.map((report) =>
+      `<option value="${esc(report.id)}">${esc(shortDateTime(report.modified))} · ${esc(report.id)}</option>`
+    ).join("");
+    state.selectedReport = state.reports.some((report) => report.id === previous) ? previous : state.reports[0].id;
+    select.value = state.selectedReport;
+    updateReportButtons();
+  }
+
+  function selectedReport() {
+    return state.reports.find((report) => report.id === state.selectedReport) || null;
+  }
+
+  function updateReportButtons() {
+    const report = selectedReport();
+    $("mdBtn").disabled = !report || !report.markdown;
+    $("jsonBtn").disabled = !report || !report.json;
+    $("mdBtn").classList.toggle("active", state.reportFormat === "md");
+    $("jsonBtn").classList.toggle("active", state.reportFormat === "json");
+  }
+
+  async function loadReport(format) {
+    const report = selectedReport();
+    if (!report) return;
+    const file = format === "json" ? report.json : report.markdown;
+    if (!file) return;
+    state.reportFormat = format;
+    updateReportButtons();
+    try {
+      const response = await fetch(`/api/reports/${encodeURIComponent(file)}`, { cache: "no-store" });
+      if (!response.ok) throw new Error(`report HTTP ${response.status}`);
+      const text = await response.text();
+      if (format === "json") {
+        try {
+          $("reportView").textContent = JSON.stringify(JSON.parse(text), null, 2);
+        } catch {
+          $("reportView").textContent = text;
+        }
+      } else {
+        $("reportView").textContent = text;
+      }
+    } catch (error) {
+      $("reportView").textContent = `Could not load report: ${error.message}`;
+    }
+  }
+
+  async function getJson(path) {
+    const response = await fetch(path, { cache: "no-store" });
+    if (!response.ok) throw new Error(`${path} HTTP ${response.status}`);
+    return response.json();
+  }
+
+  async function refreshStatus() {
+    const status = await getJson("/api/status");
+    state.status = status;
+    renderHeader(status);
+    renderKpis(status);
+    renderSymbols(status);
+    if (status.recent_events && status.recent_events.length && !state.logs.length) {
+      state.logs = status.recent_events;
+      renderLogs();
+    }
+    if (status.state_error) {
+      showError(status.state_error);
+    } else {
+      hideError();
+    }
+  }
+
+  async function refreshLogs() {
+    const data = await getJson("/api/logs?limit=250");
+    state.logs = data.events || [];
+    renderLogs();
+  }
+
+  async function refreshReports() {
+    const data = await getJson("/api/reports");
+    state.reports = data.reports || [];
+    renderReports();
+    if (!state.reportLoaded && state.selectedReport) {
+      state.reportLoaded = true;
+      await loadReport(state.reportFormat);
+    }
+  }
+
+  async function refreshAll() {
+    if (state.busy) return;
+    state.busy = true;
+    $("refreshBtn").disabled = true;
+    try {
+      await Promise.all([refreshStatus(), refreshLogs(), refreshReports()]);
+      $("lastUpdated").textContent = shortTime(new Date());
+    } catch (error) {
+      showError(error.message || String(error));
+    } finally {
+      state.busy = false;
+      $("refreshBtn").disabled = false;
+    }
+  }
+
+  function showError(message) {
+    const banner = $("errorBanner");
+    banner.textContent = `Dashboard data warning: ${message}`;
+    banner.classList.remove("hidden");
+  }
+  function hideError() { $("errorBanner").classList.add("hidden"); }
+
+  function updateCountdown() {
+    const target = state.countdownTarget;
+    if (!target) { $("countdown").textContent = "--:--"; return; }
+    const seconds = Math.max(0, Math.floor((target.getTime() - Date.now()) / 1000));
+    const mm = String(Math.floor(seconds / 60)).padStart(2, "0");
+    const ss = String(seconds % 60).padStart(2, "0");
+    $("countdown").textContent = `${mm}:${ss}`;
+    if (seconds <= 0) {
+      // Let the next auto-refresh pick up the new candle.
+      $("countdown").textContent = "00:00";
+    }
+  }
+
+  function bind() {
+    $("autoRefresh").addEventListener("change", (event) => {
+      state.auto = event.target.checked;
+    });
+    $("refreshBtn").addEventListener("click", () => refreshAll());
+    $("filters").addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-filter]");
+      if (!button) return;
+      state.filter = button.dataset.filter;
+      document.querySelectorAll("#filters button").forEach((item) => item.classList.remove("active"));
+      button.classList.add("active");
+      renderLogs();
+    });
+    $("reportSelect").addEventListener("change", (event) => {
+      state.selectedReport = event.target.value;
+      updateReportButtons();
+      $("reportView").textContent = "Loading report…";
+      loadReport(state.reportFormat);
+    });
+    $("mdBtn").addEventListener("click", () => loadReport("md"));
+    $("jsonBtn").addEventListener("click", () => loadReport("json"));
+  }
+
+  bind();
+  refreshAll();
+  setInterval(updateCountdown, 1000);
+  setInterval(() => { if (state.auto) refreshAll(); }, 4000);
+  updateCountdown();
+})();
+</script>
+</body>
+</html>
