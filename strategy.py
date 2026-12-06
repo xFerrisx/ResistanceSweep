@@ -1,4 +1,4 @@
-"""Pure market-structure and signal logic for the 15m resistance-sweep strategy.
+"""Pure market-structure logic for the 15m long/short liquidity-sweep strategies.
 
 This module is intentionally free of exchange, state, and async dependencies.
 The live bot and the backtester call the exact same functions, so a change to
@@ -33,7 +33,9 @@ from telemetry import FunnelCounters
 
 EntryTimeframe = Literal["15m"]
 HtfTimeframe = Literal["1h"]
+Side = Literal["short", "long"]
 ConfirmationMode = Literal["volume_bearish", "break_low", "either"]
+LongConfirmationMode = Literal["volume_bullish", "break_high", "either"]
 
 OHLCV_COLUMNS = ("open", "high", "low", "close", "volume")
 TIMEFRAME_TO_TIMEDELTA = {
@@ -67,8 +69,12 @@ class StrategyParams:
     upper_wick_body_mult: float = 2.0
     close_position_max: float = 0.35
     confirmation_mode: ConfirmationMode = "volume_bearish"
+    lower_wick_body_mult: float = 2.0
+    close_position_min: float = 0.65
+    long_confirmation_mode: LongConfirmationMode = "break_high"
     sweep_volume_mult: float = 1.3
     break_low_volume_mult: float = 1.0
+    break_high_volume_mult: float = 1.0
     stop_atr_buffer: float = 0.5
     tp1_r_multiple: float = 1.5
     tp2_r_multiple: float = 2.8
@@ -84,10 +90,14 @@ class StrategyParams:
             raise ValueError("swing_lookback is too short for the pivot window")
         if self.confirmation_mode not in ("volume_bearish", "break_low", "either"):
             raise ValueError(f"Unknown confirmation mode: {self.confirmation_mode}")
+        if self.long_confirmation_mode not in ("volume_bullish", "break_high", "either"):
+            raise ValueError(f"Unknown long confirmation mode: {self.long_confirmation_mode}")
         if not 0.0 < self.close_position_max <= 1.0:
             raise ValueError("close_position_max must be in (0, 1]")
-        if self.upper_wick_body_mult < 0:
-            raise ValueError("upper_wick_body_mult must be non-negative")
+        if not 0.0 <= self.close_position_min < 1.0:
+            raise ValueError("close_position_min must be in [0, 1)")
+        if self.upper_wick_body_mult < 0 or self.lower_wick_body_mult < 0:
+            raise ValueError("wick/body multipliers must be non-negative")
         if self.sweep_proximity_atr < 0:
             raise ValueError("sweep_proximity_atr must be non-negative")
         if self.stop_atr_buffer < 0:
@@ -106,9 +116,9 @@ class StrategyParams:
 
 @dataclass(frozen=True, slots=True)
 class Signal:
-    """A confirmed short setup.
+    """A confirmed short or long liquidity-sweep setup.
 
-    Prices are planning levels calculated from the confirmation close.  The
+    Prices are planning levels calculated from the confirmation close. The
     executor recalculates TP levels from the actual fill while keeping the
     structural stop fixed.
     """
@@ -132,14 +142,15 @@ class Signal:
     upper_wick: float = 0.0
     body: float = 0.0
     upper_wick_body_ratio: float = 0.0
-
-    @property
-    def side(self) -> Literal["short"]:
-        return "short"
+    side: Side = "short"
+    swing_low: float = 0.0
+    lower_wick: float = 0.0
+    lower_wick_body_ratio: float = 0.0
+    close_position: float = 0.0
 
     @property
     def signal_id(self) -> str:
-        return f"{self.symbol}|{self.signal_time.isoformat()}"
+        return f"{self.symbol}|{self.side}|{self.signal_time.isoformat()}"
 
 
 # ---------------------------------------------------------------------------
@@ -324,9 +335,11 @@ def align_htf_trend(
         direction="backward",
         allow_exact_matches=True,
     )
-    trend_ok = (merged["htf_close"] < merged["htf_ema"]).fillna(False).to_numpy(dtype=bool)
+    bearish = (merged["htf_close"] < merged["htf_ema"]).fillna(False).to_numpy(dtype=bool)
+    bullish = (merged["htf_close"] > merged["htf_ema"]).fillna(False).to_numpy(dtype=bool)
     entry_frame = entry_frame.copy()
-    entry_frame["htf_bearish"] = trend_ok
+    entry_frame["htf_bearish"] = bearish
+    entry_frame["htf_bullish"] = bullish
     return entry_frame
 
 
@@ -335,21 +348,16 @@ def align_htf_trend(
 # ---------------------------------------------------------------------------
 
 
-def pivot_indices(
-    high: pd.Series,
-    left: int = 3,
-    right: int = 3,
+def _pivot_indices(
+    series: pd.Series,
+    left: int,
+    right: int,
+    *,
+    find_high: bool,
 ) -> list[int]:
-    """Return strict fractal swing-high positions.
-
-    ``high[i]`` must be strictly greater than every high in
-    ``[i-left, i+right]`` (excluding itself).  A pivot is only knowable once the
-    ``right`` following candles have closed.
-    """
-
     if left < 1 or right < 1:
         raise ValueError("pivot left/right must be >= 1")
-    values = high.to_numpy(dtype=float)
+    values = series.to_numpy(dtype=float)
     n = len(values)
     pivots: list[int] = []
     for idx in range(left, n - right):
@@ -357,31 +365,43 @@ def pivot_indices(
         if not np.isfinite(center):
             continue
         window = np.concatenate((values[idx - left : idx], values[idx + 1 : idx + right + 1]))
-        if window.size and center > float(np.max(window)):
+        if not window.size:
+            continue
+        extreme = float(np.max(window)) if find_high else float(np.min(window))
+        if (find_high and center > extreme) or (not find_high and center < extreme):
             pivots.append(idx)
     return pivots
 
 
-def swing_context(
+def pivot_indices(
     high: pd.Series,
+    left: int = 3,
+    right: int = 3,
+) -> list[int]:
+    """Return strict fractal swing-high positions."""
+
+    return _pivot_indices(high, left, right, find_high=True)
+
+
+def pivot_low_indices(
+    low: pd.Series,
+    left: int = 3,
+    right: int = 3,
+) -> list[int]:
+    """Return strict fractal swing-low positions."""
+
+    return _pivot_indices(low, left, right, find_high=False)
+
+
+def _swing_context_from_values(
+    values: np.ndarray,
+    pivot_idx: list[int],
     lookback: int,
-    left: int,
     right: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return the latest confirmed swing price and pivot index for every bar.
-
-    At bar ``i`` only pivots with ``pivot_index + right <= i`` are eligible, and
-    the pivot must be no older than ``lookback`` bars.  The implementation keeps
-    a single most-recent pivot: if that pivot is too old, every earlier pivot is
-    older still and therefore also ineligible.
-    """
-
-    values = high.to_numpy(dtype=float)
     n = len(values)
-    pivot_idx = pivot_indices(high, left=left, right=right)
     prices = np.full(n, np.nan, dtype=float)
     indices = np.full(n, -1, dtype=int)
-
     cursor = 0
     current_pivot: int | None = None
     for idx in range(n):
@@ -394,12 +414,60 @@ def swing_context(
     return prices, indices
 
 
+def swing_context(
+    high: pd.Series,
+    lookback: int,
+    left: int,
+    right: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the latest confirmed swing-high price/index for every bar."""
+
+    values = high.to_numpy(dtype=float)
+    return _swing_context_from_values(
+        values,
+        pivot_indices(high, left=left, right=right),
+        lookback,
+        right,
+    )
+
+
+def swing_low_context(
+    low: pd.Series,
+    lookback: int,
+    left: int,
+    right: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the latest confirmed swing-low price/index for every bar."""
+
+    values = low.to_numpy(dtype=float)
+    return _swing_context_from_values(
+        values,
+        pivot_low_indices(low, left=left, right=right),
+        lookback,
+        right,
+    )
+
+
 def latest_swing_high(df: pd.DataFrame, params: StrategyParams) -> float | None:
     """Convenience helper returning the latest confirmed swing high, if any."""
 
     prepared = prepare_entry_frame(df, params)
     prices, _ = swing_context(
         prepared["high"],
+        lookback=params.swing_lookback,
+        left=params.pivot_left,
+        right=params.pivot_right,
+    )
+    value = prices[-1]
+    return None if not np.isfinite(value) else float(value)
+
+
+def latest_swing_low(df: pd.DataFrame, params: StrategyParams) -> float | None:
+    """Convenience helper returning the latest confirmed swing low, if any."""
+
+    prepared = prepare_entry_frame(df, params)
+    prices, _ = swing_low_context(
+        prepared["low"],
         lookback=params.swing_lookback,
         left=params.pivot_left,
         right=params.pivot_right,
@@ -426,22 +494,37 @@ def _suppression_geometry(
     low: float,
     close: float,
     params: StrategyParams,
-) -> tuple[bool, float, float]:
+) -> tuple[bool, float, float, float]:
     candle_range = high - low
     if candle_range <= 0:
-        return False, 0.0, 0.0
+        return False, 0.0, 0.0, 0.0
     body = abs(close - open_)
     upper_wick = high - max(open_, close)
+    close_position = (close - low) / candle_range
     wick_ok = upper_wick >= params.upper_wick_body_mult * body
-    close_ok = close <= low + params.close_position_max * candle_range
-    return bool(wick_ok and close_ok), upper_wick, body
+    close_ok = close_position <= params.close_position_max
+    return bool(wick_ok and close_ok), upper_wick, body, close_position
 
 
-def _confirmation_ok(
-    sweep: pd.Series,
-    confirmation: pd.Series,
+def _rejection_geometry_long(
+    open_: float,
+    high: float,
+    low: float,
+    close: float,
     params: StrategyParams,
-) -> tuple[bool, float, float]:
+) -> tuple[bool, float, float, float]:
+    candle_range = high - low
+    if candle_range <= 0:
+        return False, 0.0, 0.0, 0.0
+    body = abs(close - open_)
+    lower_wick = min(open_, close) - low
+    close_position = (close - low) / candle_range
+    wick_ok = lower_wick >= params.lower_wick_body_mult * body
+    close_ok = close_position >= params.close_position_min
+    return bool(wick_ok and close_ok), lower_wick, body, close_position
+
+
+def _volume_ratios(sweep: pd.Series, confirmation: pd.Series) -> tuple[float, float]:
     sweep_ratio = (
         float(sweep["volume"] / sweep["volume_sma"])
         if np.isfinite(sweep["volume_sma"]) and sweep["volume_sma"] > 0
@@ -452,7 +535,15 @@ def _confirmation_ok(
         if np.isfinite(confirmation["volume_sma"]) and confirmation["volume_sma"] > 0
         else float("nan")
     )
+    return sweep_ratio, confirmation_ratio
 
+
+def _confirmation_ok(
+    sweep: pd.Series,
+    confirmation: pd.Series,
+    params: StrategyParams,
+) -> tuple[bool, float, float]:
+    sweep_ratio, confirmation_ratio = _volume_ratios(sweep, confirmation)
     volume_bearish = bool(
         np.isfinite(sweep_ratio)
         and sweep_ratio >= params.sweep_volume_mult
@@ -464,7 +555,6 @@ def _confirmation_ok(
         and confirmation["close"] < confirmation["open"]
         and confirmation["low"] < sweep["low"]
     )
-
     if params.confirmation_mode == "volume_bearish":
         ok = volume_bearish
     elif params.confirmation_mode == "break_low":
@@ -472,6 +562,173 @@ def _confirmation_ok(
     else:
         ok = volume_bearish or break_low
     return ok, sweep_ratio, confirmation_ratio
+
+
+def _confirmation_ok_long(
+    sweep: pd.Series,
+    confirmation: pd.Series,
+    params: StrategyParams,
+) -> tuple[bool, float, float]:
+    """Bullish confirmation.
+
+    ``break_high`` intentionally requires both the sweep-volume expansion and a
+    high-volume bullish confirmation that trades through the sweep candle's
+    high.  ``volume_bullish`` only requires the sweep volume and a bullish next
+    candle, while ``either`` accepts either interpretation.
+    """
+
+    sweep_ratio, confirmation_ratio = _volume_ratios(sweep, confirmation)
+    bullish = bool(confirmation["close"] > confirmation["open"])
+    volume_bullish = bool(
+        np.isfinite(sweep_ratio) and sweep_ratio >= params.sweep_volume_mult and bullish
+    )
+    break_high = bool(
+        np.isfinite(sweep_ratio)
+        and np.isfinite(confirmation_ratio)
+        and sweep_ratio >= params.sweep_volume_mult
+        and confirmation_ratio >= params.break_high_volume_mult
+        and bullish
+        and confirmation["high"] > sweep["high"]
+    )
+    if params.long_confirmation_mode == "volume_bullish":
+        ok = volume_bullish
+    elif params.long_confirmation_mode == "break_high":
+        ok = break_high
+    else:
+        ok = volume_bullish or break_high
+    return ok, sweep_ratio, confirmation_ratio
+
+
+def _evaluate_side_at(
+    entry: pd.DataFrame,
+    confirmation_idx: int,
+    side: Side,
+    params: StrategyParams,
+    symbol: str,
+    swing_high_price: np.ndarray,
+    swing_low_price: np.ndarray,
+) -> tuple[Signal | None, str]:
+    sweep_idx = confirmation_idx - 1
+    sweep = entry.iloc[sweep_idx]
+    confirmation = entry.iloc[confirmation_idx]
+    candle_atr = float(sweep["atr"])
+    if not np.isfinite(candle_atr) or candle_atr <= 0:
+        return None, "invalid_atr"
+    proximity = params.sweep_proximity_atr * candle_atr
+    entry_reference = float(confirmation["close"])
+    signal_time = entry.index[confirmation_idx] + params.entry_delta
+
+    if side == "short":
+        swing_high = swing_high_price[sweep_idx]
+        if not np.isfinite(swing_high):
+            return None, "no_swing"
+        swept_or_tested = bool(
+            sweep["high"] > swing_high or sweep["high"] >= swing_high - proximity
+        )
+        if not swept_or_tested or sweep["close"] >= swing_high:
+            return None, "rejected_sweep"
+        geometry_ok, upper_wick, body, close_position = _suppression_geometry(
+            float(sweep["open"]),
+            float(sweep["high"]),
+            float(sweep["low"]),
+            float(sweep["close"]),
+            params,
+        )
+        if not geometry_ok:
+            return None, "failed_suppression"
+        confirmation_ok, sweep_ratio, confirmation_ratio = _confirmation_ok(
+            sweep, confirmation, params
+        )
+        if not confirmation_ok:
+            return None, "failed_confirmation"
+        sweep_extreme = float(max(sweep["high"], swing_high))
+        stop_price = sweep_extreme + params.stop_atr_buffer * candle_atr
+        stop_distance = stop_price - entry_reference
+        if stop_distance <= 0:
+            return None, "invalid_stop"
+        tp1_price = entry_reference - params.tp1_r_multiple * stop_distance
+        tp2_price = entry_reference - params.tp2_r_multiple * stop_distance
+        return (
+            Signal(
+                symbol=symbol,
+                side="short",
+                signal_time=signal_time,
+                sweep_bar_time=entry.index[sweep_idx],
+                confirmation_bar_time=entry.index[confirmation_idx],
+                entry_reference=entry_reference,
+                swing_high=float(swing_high),
+                sweep_high=sweep_extreme,
+                sweep_low=float(sweep["low"]),
+                atr=candle_atr,
+                stop_price=float(stop_price),
+                stop_distance=float(stop_distance),
+                tp1_price=float(tp1_price),
+                tp2_price=float(tp2_price),
+                confirmation_mode=params.confirmation_mode,
+                sweep_volume_ratio=float(sweep_ratio),
+                confirmation_volume_ratio=float(confirmation_ratio),
+                upper_wick=float(upper_wick),
+                body=float(body),
+                upper_wick_body_ratio=float(upper_wick / max(body, 1e-12)),
+                close_position=float(close_position),
+            ),
+            "signal",
+        )
+
+    swing_low = swing_low_price[sweep_idx]
+    if not np.isfinite(swing_low):
+        return None, "no_swing"
+    swept_or_tested = bool(sweep["low"] < swing_low or sweep["low"] <= swing_low + proximity)
+    if not swept_or_tested or sweep["close"] <= swing_low:
+        return None, "rejected_sweep"
+    geometry_ok, lower_wick, body, close_position = _rejection_geometry_long(
+        float(sweep["open"]),
+        float(sweep["high"]),
+        float(sweep["low"]),
+        float(sweep["close"]),
+        params,
+    )
+    if not geometry_ok:
+        return None, "failed_suppression"
+    confirmation_ok, sweep_ratio, confirmation_ratio = _confirmation_ok_long(
+        sweep, confirmation, params
+    )
+    if not confirmation_ok:
+        return None, "failed_confirmation"
+    sweep_extreme = float(min(sweep["low"], swing_low))
+    stop_price = sweep_extreme - params.stop_atr_buffer * candle_atr
+    stop_distance = entry_reference - stop_price
+    if stop_distance <= 0:
+        return None, "invalid_stop"
+    tp1_price = entry_reference + params.tp1_r_multiple * stop_distance
+    tp2_price = entry_reference + params.tp2_r_multiple * stop_distance
+    return (
+        Signal(
+            symbol=symbol,
+            side="long",
+            signal_time=signal_time,
+            sweep_bar_time=entry.index[sweep_idx],
+            confirmation_bar_time=entry.index[confirmation_idx],
+            entry_reference=entry_reference,
+            swing_high=0.0,
+            sweep_high=float(sweep["high"]),
+            sweep_low=sweep_extreme,
+            atr=candle_atr,
+            stop_price=float(stop_price),
+            stop_distance=float(stop_distance),
+            tp1_price=float(tp1_price),
+            tp2_price=float(tp2_price),
+            confirmation_mode=params.long_confirmation_mode,
+            sweep_volume_ratio=float(sweep_ratio),
+            confirmation_volume_ratio=float(confirmation_ratio),
+            body=float(body),
+            lower_wick=float(lower_wick),
+            lower_wick_body_ratio=float(lower_wick / max(body, 1e-12)),
+            swing_low=float(swing_low),
+            close_position=float(close_position),
+        ),
+        "signal",
+    )
 
 
 def detect_signals(
@@ -483,22 +740,30 @@ def detect_signals(
     telemetry: FunnelCounters | None = None,
     latest_only: bool = False,
     telemetry_from: pd.Timestamp | None = None,
+    sides: Sequence[Side] = ("short",),
 ) -> list[Signal]:
-    """Detect confirmed signals in the supplied closed-candle history.
+    """Detect confirmed short and/or long signals on closed candles.
 
-    The function uses no future 1H or 15m candle.  A signal is only emitted when
-    its confirmation candle is the bar immediately after the sweep candle.
-    ``telemetry`` is optional; when supplied, each evaluated confirmation candle
-    increments exactly one funnel outcome.  ``latest_only`` is used by the live
-    loop so a 500-bar history does not inflate the per-cycle counters.
+    Both sides share the 1H EMA regime check: shorts are eligible below the 1H
+    EMA(200), longs above it. Because those filters are mutually exclusive, one
+    confirmation candle records at most one funnel outcome.
     """
 
+    requested = tuple(dict.fromkeys(sides))
+    if not requested:
+        raise ValueError("at least one side must be requested")
     entry = prepare_entry_frame(df_15m, params)
     htf = prepare_htf_frame(df_1h, params)
     entry = align_htf_trend(entry, htf, entry_delta=params.entry_delta)
 
-    swing_price, swing_idx = swing_context(
+    swing_high_price, _ = swing_context(
         entry["high"],
+        lookback=params.swing_lookback,
+        left=params.pivot_left,
+        right=params.pivot_right,
+    )
+    swing_low_price, _ = swing_low_context(
+        entry["low"],
         lookback=params.swing_lookback,
         left=params.pivot_left,
         right=params.pivot_right,
@@ -532,86 +797,28 @@ def detect_signals(
             signal_close = entry.index[confirmation_idx] + params.entry_delta
             if signal_close < cutoff:
                 continue
-        # Trend rejection is checked first so the funnel is mutually exclusive
-        # and the expensive geometry work is skipped.
         confirmation = entry.iloc[confirmation_idx]
-        if not bool(confirmation["htf_bearish"]):
+        eligible: list[Side] = []
+        if "short" in requested and bool(confirmation["htf_bearish"]):
+            eligible.append("short")
+        if "long" in requested and bool(confirmation["htf_bullish"]):
+            eligible.append("long")
+        if not eligible:
             record("rejected_htf")
             continue
-
-        sweep_idx = confirmation_idx - 1
-        swing_high = swing_price[sweep_idx]
-        if not np.isfinite(swing_high):
-            record("no_swing")
-            continue
-
-        sweep = entry.iloc[sweep_idx]
-        candle_atr = float(sweep["atr"])
-        if not np.isfinite(candle_atr) or candle_atr <= 0:
-            record("invalid_atr")
-            continue
-
-        proximity = params.sweep_proximity_atr * candle_atr
-        swept_or_tested = bool(
-            sweep["high"] > swing_high or sweep["high"] >= swing_high - proximity
-        )
-        if not swept_or_tested or sweep["close"] >= swing_high:
-            record("rejected_sweep")
-            continue
-
-        suppression_ok, upper_wick, body = _suppression_geometry(
-            float(sweep["open"]),
-            float(sweep["high"]),
-            float(sweep["low"]),
-            float(sweep["close"]),
-            params,
-        )
-        if not suppression_ok:
-            record("failed_suppression")
-            continue
-
-        confirmation_ok, sweep_ratio, confirmation_ratio = _confirmation_ok(
-            sweep, confirmation, params
-        )
-        if not confirmation_ok:
-            record("failed_confirmation")
-            continue
-
-        entry_reference = float(confirmation["close"])
-        sweep_high = float(max(sweep["high"], swing_high))
-        stop_price = sweep_high + params.stop_atr_buffer * candle_atr
-        stop_distance = stop_price - entry_reference
-        if stop_distance <= 0:
-            record("invalid_stop")
-            continue
-
-        tp1_price = entry_reference - params.tp1_r_multiple * stop_distance
-        tp2_price = entry_reference - params.tp2_r_multiple * stop_distance
-        signal_time = entry.index[confirmation_idx] + params.entry_delta
-        signals.append(
-            Signal(
-                symbol=symbol,
-                signal_time=signal_time,
-                sweep_bar_time=entry.index[sweep_idx],
-                confirmation_bar_time=entry.index[confirmation_idx],
-                entry_reference=entry_reference,
-                swing_high=float(swing_high),
-                sweep_high=sweep_high,
-                sweep_low=float(sweep["low"]),
-                atr=candle_atr,
-                stop_price=float(stop_price),
-                stop_distance=float(stop_distance),
-                tp1_price=float(tp1_price),
-                tp2_price=float(tp2_price),
-                confirmation_mode=params.confirmation_mode,
-                sweep_volume_ratio=float(sweep_ratio),
-                confirmation_volume_ratio=float(confirmation_ratio),
-                upper_wick=float(upper_wick),
-                body=float(body),
-                upper_wick_body_ratio=float(upper_wick / max(body, 1e-12)),
+        for side in eligible:
+            signal, outcome = _evaluate_side_at(
+                entry,
+                confirmation_idx,
+                side,
+                params,
+                symbol,
+                swing_high_price,
+                swing_low_price,
             )
-        )
-        record("signal")
+            record(outcome)
+            if signal is not None:
+                signals.append(signal)
     return signals
 
 
@@ -622,13 +829,9 @@ def latest_confirmed_signal(
     *,
     symbol: str = "",
     telemetry: FunnelCounters | None = None,
+    sides: Sequence[Side] = ("short",),
 ) -> Signal | None:
-    """Return a signal only if the most recent closed 15m candle produced it.
-
-    The live bot calls this immediately after a candle close.  Looking only at
-    the last confirmation bar prevents stale entries after a restart or a
-    missed scheduler tick and ensures telemetry counts one candle per cycle.
-    """
+    """Return the newest confirmed signal across the requested sides."""
 
     if len(df_15m) < 3:
         if telemetry is not None:
@@ -641,6 +844,7 @@ def latest_confirmed_signal(
         symbol=symbol,
         telemetry=telemetry,
         latest_only=True,
+        sides=sides,
     )
     if not signals:
         return None

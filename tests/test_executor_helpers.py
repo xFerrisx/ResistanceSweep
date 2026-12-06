@@ -9,10 +9,12 @@ import pytest
 from config import Settings
 from executor import (
     BybitExecutor,
+    EntryFill,
     _flatten_url_strings,
     _snapshot_order,
     make_client_order_id,
 )
+from risk_manager import MarketConstraints
 from state_store import BOT_CLIENT_ORDER_PREFIX
 
 
@@ -79,6 +81,89 @@ class FakePositionModeExchange(FakeMarginExchange):
     async def set_position_mode(self, hedged, symbol=None, params=None):
         self.position_mode_calls.append((hedged, symbol))
         return {}
+
+
+@pytest.mark.asyncio
+async def test_long_stop_and_take_profit_use_sell_orders(monkeypatch) -> None:
+    settings = Settings(
+        trading_mode="backtest",
+        symbols="BTC/USDT:USDT",
+        max_leverage=3,
+        _env_file=None,
+    )
+    executor = BybitExecutor(settings, FakeAlerts())
+    executor.constraints["BTC/USDT:USDT"] = MarketConstraints(
+        "BTC/USDT:USDT", 0.001, 0.1, min_amount=0.001, min_notional=5.0
+    )
+    executor.exchange = SimpleNamespace(
+        amount_to_precision=lambda symbol, value: round(value, 3),
+        price_to_precision=lambda symbol, value: round(value, 1),
+    )
+    calls: list[dict] = []
+
+    async def fake_create_order(**kwargs):
+        calls.append(kwargs)
+        return {"id": f"o-{len(calls)}"}
+
+    monkeypatch.setattr(executor, "_create_order_safe", fake_create_order)
+    assert executor.normalize_stop("BTC/USDT:USDT", 99.04, "long") == pytest.approx(99.0)
+
+    await executor.place_stop_loss(symbol="BTC/USDT:USDT", qty=1.0, stop_price=99.0, side="long")
+    await executor.place_take_profit(symbol="BTC/USDT:USDT", qty=2.0, price=103.0, side="long")
+    assert calls[0]["side"] == "sell"
+    assert calls[0]["params"]["stopLossPrice"] == pytest.approx(99.0)
+    assert calls[1]["side"] == "sell"
+    assert calls[1]["price"] == pytest.approx(103.0)
+
+
+@pytest.mark.asyncio
+async def test_long_post_only_entry_waits_for_rally_and_buys(monkeypatch) -> None:
+    settings = Settings(
+        trading_mode="backtest",
+        symbols="BTC/USDT:USDT",
+        max_leverage=3,
+        post_only_timeout_seconds=2,
+        _env_file=None,
+    )
+    executor = BybitExecutor(settings, FakeAlerts())
+    executor.constraints["BTC/USDT:USDT"] = MarketConstraints(
+        "BTC/USDT:USDT", 0.001, 0.1, min_amount=0.001, min_notional=5.0
+    )
+    executor.exchange = SimpleNamespace(
+        amount_to_precision=lambda symbol, value: round(value, 3),
+        price_to_precision=lambda symbol, value: round(value, 1),
+    )
+    calls: list[dict] = []
+
+    async def fake_ticker(symbol):
+        return 100.6
+
+    async def fake_create_order(**kwargs):
+        calls.append(kwargs)
+        return {"id": "long-entry"}
+
+    async def fake_await(order_id, symbol, qty, limit, **kwargs):
+        return EntryFill(
+            filled_qty=qty,
+            average_price=limit,
+            order_ids=[order_id],
+            client_order_id="c",
+        )
+
+    monkeypatch.setattr(executor, "fetch_ticker_price", fake_ticker)
+    monkeypatch.setattr(executor, "_create_order_safe", fake_create_order)
+    monkeypatch.setattr(executor, "_await_entry_fill", fake_await)
+
+    fill = await executor.create_post_only_entry(
+        symbol="BTC/USDT:USDT",
+        qty=1.0,
+        intended_price=100.4,
+        limit_price=100.5,
+        side="long",
+    )
+    assert calls[0]["side"] == "buy"
+    assert calls[0]["params"]["postOnly"] is True
+    assert fill.filled_qty == pytest.approx(1.0)
 
 
 def test_client_order_id_is_bybit_safe() -> None:

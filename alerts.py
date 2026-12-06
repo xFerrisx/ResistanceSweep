@@ -204,7 +204,8 @@ class AlertManager:
 
     # Convenience wrappers for the most important operational events.
     async def entry(self, **data: Any) -> None:
-        await self.notify("entry", "short entry opened", **data)
+        side = str(data.get("side") or "short").upper()
+        await self.notify("entry", f"{side} entry opened", **data)
 
     async def tp1(self, **data: Any) -> None:
         await self.notify("tp1", "TP1 filled; stop moved to breakeven", **data)

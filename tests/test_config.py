@@ -18,6 +18,24 @@ def test_default_backtest_config() -> None:
     assert settings.max_leverage == 3
     assert settings.daily_drawdown_limit == 0.15
     assert settings.confirmation_mode == "volume_bearish"
+    assert settings.max_concurrent_positions == 2
+    assert settings.enable_short_strategy is True
+    assert settings.enable_long_strategy is True
+    assert settings.long_confirmation_mode == "break_high"
+    assert settings.lower_wick_body_mult == 2.0
+    assert settings.close_position_min == 0.65
+
+
+def test_max_concurrent_positions_env_is_accepted(monkeypatch) -> None:
+    monkeypatch.setenv("MAX_CONCURRENT_POSITIONS", "4")
+    settings = Settings(trading_mode="backtest", _env_file=None)
+    assert settings.max_concurrent_positions == 4
+
+
+def test_legacy_max_concurrent_shorts_env_is_accepted(monkeypatch) -> None:
+    monkeypatch.setenv("MAX_CONCURRENT_SHORTS", "3")
+    settings = Settings(trading_mode="backtest", _env_file=None)
+    assert settings.max_concurrent_positions == 3
 
 
 def test_daily_drawdown_limit_allows_at_least_25_percent() -> None:

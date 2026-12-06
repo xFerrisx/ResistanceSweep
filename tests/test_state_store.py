@@ -35,6 +35,30 @@ def make_trade() -> Trade:
     )
 
 
+def test_long_trade_pnl_and_excursions_are_direction_aware() -> None:
+    trade = Trade(
+        id="long-1",
+        symbol="ETH/USDT:USDT",
+        side="long",
+        status="open",
+        entry_price=100.0,
+        qty=2.0,
+        remaining_qty=1.0,
+        initial_stop=99.0,
+        stop_price=99.0,
+        stop_distance=1.0,
+        entry_fee=0.05,
+    )
+    trade.add_exit(ExitFill(price=102.0, qty=1.0, fee=0.02, reason="tp1", reference_price=102.0))
+    assert trade.realized_pnl == pytest.approx(1.93)
+    trade.observe_price(103.0)
+    trade.observe_price(98.5)
+    assert trade.mfe_price == pytest.approx(103.0)
+    assert trade.mae_price == pytest.approx(98.5)
+    assert trade.mfe_r == pytest.approx(3.0)
+    assert trade.mae_r == pytest.approx(1.5)
+
+
 def stop(order_id: str, price: float, status: str = "open") -> OrderSnapshot:
     return OrderSnapshot(
         id=order_id,
@@ -119,6 +143,60 @@ def test_reconcile_adopts_existing_bracket_and_flags_duplicate(tmp_path) -> None
     assert trade.tp1_order_id == "tp1"
     assert trade.tp2_order_id == "tp2"
     assert "sl2" in report.duplicate_stop_orders
+    assert not report.needs_operator_action
+
+
+def test_reconcile_long_adopts_sell_side_bracket(tmp_path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    state = store.load()
+    state.open_trades["long-1"] = Trade(
+        id="long-1",
+        symbol="ETH/USDT:USDT",
+        side="long",
+        status="open",
+        entry_price=100.0,
+        qty=2.0,
+        remaining_qty=2.0,
+        initial_stop=99.0,
+        stop_price=99.0,
+        tp1_price=101.5,
+        tp2_price=102.8,
+        tp1_qty=1.0,
+        tp2_qty=1.0,
+        breakeven_price=100.2,
+        stop_distance=1.0,
+    )
+    store.save(state)
+
+    def sell_order(order_id, order_type, price, stop_price=None):
+        return OrderSnapshot(
+            id=order_id,
+            symbol="ETH/USDT:USDT",
+            side="sell",
+            type=order_type,
+            amount=1.0,
+            filled=0.0,
+            remaining=1.0,
+            price=price,
+            stop_price=stop_price,
+            status="open",
+            reduce_only=True,
+        )
+
+    report = store.reconcile(
+        positions=[PositionSnapshot("ETH/USDT:USDT", "long", 2.0, 100.0, 101.0)],
+        orders=[
+            sell_order("long-sl", "stop", None, 99.0),
+            sell_order("long-tp1", "limit", 101.5),
+            sell_order("long-tp2", "limit", 102.8),
+        ],
+        now=datetime(2024, 1, 1, tzinfo=UTC),
+    )
+    trade = store.state.open_trades["long-1"]
+    assert trade.sl_order_id == "long-sl"
+    assert trade.tp1_order_id == "long-tp1"
+    assert trade.tp2_order_id == "long-tp2"
+    assert not report.orphan_positions
     assert not report.needs_operator_action
 
 

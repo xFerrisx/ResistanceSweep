@@ -17,9 +17,11 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_HALF_UP
-from typing import Any
+from typing import Any, Literal
 
 from config import Settings, decimal_from_float
+
+Side = Literal["short", "long"]
 
 
 class RiskError(ValueError):
@@ -145,6 +147,20 @@ def normalized_stop_for_short(stop_price: float, tick: float) -> float:
     return round_to_tick(stop_price, tick, rounding="up")
 
 
+def normalized_stop_for_long(stop_price: float, tick: float) -> float:
+    """Round a long's stop downward so the exchange stop is never tighter."""
+
+    return round_to_tick(stop_price, tick, rounding="down")
+
+
+def normalized_stop_for_side(stop_price: float, tick: float, side: Side) -> float:
+    return (
+        normalized_stop_for_short(stop_price, tick)
+        if side == "short"
+        else normalized_stop_for_long(stop_price, tick)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Sizing and exits
 # ---------------------------------------------------------------------------
@@ -175,13 +191,14 @@ class ExitPlan:
     tp2_qty: float
     breakeven_price: float
     risk_amount: float
+    side: Side = "short"
 
 
 @dataclass(frozen=True, slots=True)
 class RiskConfig:
     risk_per_trade: float = 0.01
     max_leverage: int = 3
-    max_concurrent_shorts: int = 2
+    max_concurrent_positions: int = 2
     tp1_r_multiple: float = 1.5
     tp2_r_multiple: float = 2.8
     tp1_fraction: float = 0.5
@@ -200,7 +217,7 @@ class RiskConfig:
         return cls(
             risk_per_trade=settings.risk_per_trade,
             max_leverage=settings.max_leverage,
-            max_concurrent_shorts=settings.max_concurrent_shorts,
+            max_concurrent_positions=settings.max_concurrent_positions,
             tp1_r_multiple=settings.tp1_r_multiple,
             tp2_r_multiple=settings.tp2_r_multiple,
             tp1_fraction=settings.tp1_fraction,
@@ -220,8 +237,8 @@ class RiskConfig:
             raise RiskError("risk_per_trade must be in (0, 0.5]")
         if not 1 <= self.max_leverage <= 3:
             raise RiskError("max_leverage must be between 1 and 3")
-        if self.max_concurrent_shorts < 1:
-            raise RiskError("max_concurrent_shorts must be >= 1")
+        if self.max_concurrent_positions < 1:
+            raise RiskError("max_concurrent_positions must be >= 1")
         if not 0 < self.tp1_r_multiple < self.tp2_r_multiple:
             raise RiskError("TP R-multiples must satisfy 0 < TP1 < TP2")
         if not 0 < self.tp1_fraction < 1:
@@ -273,13 +290,13 @@ class RiskManager:
         entry_price: float,
         stop_price: float,
         constraints: MarketConstraints,
+        side: Side = "short",
     ) -> PositionSize:
-        """Size a short using fixed fractional risk and a leverage cap.
+        """Size a short or long using fixed fractional risk and a leverage cap.
 
-        ``equity_usdt`` is the available USDT balance used for risk.  The
-        notional cap is ``equity * max_leverage``.  If the raw risk-based size
-        exceeds that cap, quantity is reduced and a warning is returned; the
-        caller must log/alert it.
+        ``equity_usdt`` is the available USDT balance used for risk. The
+        notional cap is ``equity * max_leverage``. If the raw risk-based size
+        exceeds that cap, quantity is reduced and a warning is returned.
         """
 
         warnings: list[str] = []
@@ -287,9 +304,9 @@ class RiskManager:
             return PositionSize(False, reason="available equity is zero")
         if entry_price <= 0 or stop_price <= 0:
             return PositionSize(False, reason="entry and stop prices must be positive")
-        stop_distance = stop_price - entry_price
+        stop_distance = stop_price - entry_price if side == "short" else entry_price - stop_price
         if stop_distance <= 0:
-            return PositionSize(False, reason="stop distance is not positive for a short")
+            return PositionSize(False, reason=f"stop distance is not positive for a {side}")
 
         risk_budget = equity_usdt * self.config.risk_per_trade
         raw_qty = risk_budget / stop_distance
@@ -338,8 +355,9 @@ class RiskManager:
                 warnings=tuple(warnings),
                 reason="quantity is too small to split into two take-profit legs",
             )
-        tp1_estimate = entry_price - self.config.tp1_r_multiple * stop_distance
-        tp2_estimate = entry_price - self.config.tp2_r_multiple * stop_distance
+        direction = -1.0 if side == "short" else 1.0
+        tp1_estimate = entry_price + direction * self.config.tp1_r_multiple * stop_distance
+        tp2_estimate = entry_price + direction * self.config.tp2_r_multiple * stop_distance
         for label, leg_qty, leg_price in (
             ("TP1", tp1_qty, tp1_estimate),
             ("TP2", tp2_qty, tp2_estimate),
@@ -354,7 +372,7 @@ class RiskManager:
                     reason=f"{label} quantity is below exchange minimum",
                 )
             # Reduce-only limit orders are validated by the exchange at their
-            # own limit price, which is below entry for a short.
+            # own target price.
             if (
                 constraints.min_notional > 0
                 and leg_qty * leg_price + 1e-9 < constraints.min_notional
@@ -407,43 +425,62 @@ class RiskManager:
         entry_price: float,
         stop_price: float,
         constraints: MarketConstraints,
+        side: Side = "short",
     ) -> ExitPlan:
         """Calculate TP1/TP2, their quantities, and the breakeven stop."""
 
-        if qty <= 0 or entry_price <= 0 or stop_price <= entry_price:
+        if qty <= 0 or entry_price <= 0 or stop_price <= 0:
+            raise RiskError("invalid entry, stop, or quantity")
+        if side == "short" and stop_price <= entry_price:
             raise RiskError("invalid entry, stop, or quantity for a short")
-        stop_distance = stop_price - entry_price
+        if side == "long" and stop_price >= entry_price:
+            raise RiskError("invalid entry, stop, or quantity for a long")
+        stop_distance = stop_price - entry_price if side == "short" else entry_price - stop_price
         tick = constraints.price_step
+        direction = -1.0 if side == "short" else 1.0
+        tp_rounding = "down" if side == "short" else "up"
         tp1_price = round_to_tick(
-            entry_price - self.config.tp1_r_multiple * stop_distance,
+            entry_price + direction * self.config.tp1_r_multiple * stop_distance,
             tick,
-            rounding="down",
+            rounding=tp_rounding,
         )
         tp2_price = round_to_tick(
-            entry_price - self.config.tp2_r_multiple * stop_distance,
+            entry_price + direction * self.config.tp2_r_multiple * stop_distance,
             tick,
-            rounding="down",
+            rounding=tp_rounding,
         )
         if tp1_price <= 0 or tp2_price <= 0:
             raise RiskError("calculated take-profit price is not positive")
-        if not (tp2_price < tp1_price < entry_price < stop_price):
-            raise RiskError("exit levels are not ordered correctly for a short")
+        if side == "short":
+            if not (tp2_price < tp1_price < entry_price < stop_price):
+                raise RiskError("exit levels are not ordered correctly for a short")
+        elif not (stop_price < entry_price < tp1_price < tp2_price):
+            raise RiskError("exit levels are not ordered correctly for a long")
 
         tp1_qty = floor_to_step(qty * self.config.tp1_fraction, constraints.amount_step)
         tp2_qty = floor_to_step(qty - tp1_qty, constraints.amount_step)
         if tp1_qty <= 0 or tp2_qty <= 0:
             raise RiskError("quantity cannot be split into two valid take-profit legs")
 
+        breakeven_rounding = "down" if side == "short" else "up"
         breakeven = round_to_tick(
-            entry_price * (1.0 - self.config.breakeven_fee_buffer_pct),
+            entry_price
+            * (
+                1.0 - self.config.breakeven_fee_buffer_pct
+                if side == "short"
+                else 1.0 + self.config.breakeven_fee_buffer_pct
+            ),
             tick,
-            rounding="down",
+            rounding=breakeven_rounding,
         )
-        if breakeven >= entry_price:
+        if side == "short" and breakeven >= entry_price:
             breakeven = round_to_tick(entry_price - tick, tick, rounding="down")
-        if breakeven <= tp1_price:
-            # Never move the stop below the already-filled TP1 level.
+        if side == "long" and breakeven <= entry_price:
+            breakeven = round_to_tick(entry_price + tick, tick, rounding="up")
+        if side == "short" and breakeven <= tp1_price:
             raise RiskError("breakeven stop would be below TP1")
+        if side == "long" and breakeven >= tp1_price:
+            raise RiskError("breakeven stop would be above TP1")
 
         return ExitPlan(
             qty=qty,
@@ -456,6 +493,7 @@ class RiskManager:
             tp2_qty=tp2_qty,
             breakeven_price=breakeven,
             risk_amount=qty * stop_distance,
+            side=side,
         )
 
     # -------------------------------------------------------- kill-switches
@@ -547,10 +585,10 @@ class RiskManager:
             )
         if reconcile_required:
             return GateDecision(False, "startup reconciliation requires operator action")
-        if open_positions >= self.config.max_concurrent_shorts:
+        if open_positions >= self.config.max_concurrent_positions:
             return GateDecision(
                 False,
-                f"maximum concurrent shorts reached ({self.config.max_concurrent_shorts})",
+                f"maximum concurrent positions reached ({self.config.max_concurrent_positions})",
             )
         return GateDecision(True, "ok")
 
@@ -596,15 +634,28 @@ def _aware_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def unrealized_pnl(
+    *,
+    entry_price: float,
+    mark_price: float,
+    qty: float,
+    side: Side = "short",
+) -> float:
+    """Gross unrealized PnL for a short or long position (fees excluded)."""
+
+    direction = 1.0 if side == "short" else -1.0
+    return (entry_price - mark_price) * qty * direction
+
+
 def unrealized_pnl_for_short(
     *,
     entry_price: float,
     mark_price: float,
     qty: float,
 ) -> float:
-    """Gross unrealized PnL for a short position (fees excluded)."""
+    """Backward-compatible short-only helper."""
 
-    return (entry_price - mark_price) * qty
+    return unrealized_pnl(entry_price=entry_price, mark_price=mark_price, qty=qty, side="short")
 
 
 def estimated_fee(
@@ -622,10 +673,14 @@ def realized_pnl_for_exits(
     qty: float,
     entry_fee: float,
     exits: Sequence[tuple[float, float, float]],
+    side: Side = "short",
 ) -> float:
     """Net PnL from ``(exit_price, qty, exit_fee)`` tuples."""
 
-    gross = sum((entry_price - exit_price) * exit_qty for exit_price, exit_qty, _ in exits)
+    direction = 1.0 if side == "short" else -1.0
+    gross = sum(
+        (entry_price - exit_price) * exit_qty * direction for exit_price, exit_qty, _ in exits
+    )
     fees = entry_fee + sum(fee for _, _, fee in exits)
     return gross - fees
 

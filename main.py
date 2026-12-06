@@ -1,4 +1,4 @@
-"""Async 15-minute candle-close runtime for the short-only sweep strategy.
+"""Async 15-minute runtime for the short and long liquidity-sweep strategies.
 
 The loop is intentionally boring: sleep until the next 15m boundary, evaluate
 only closed candles, reconcile, and let a faster monitor task manage protective
@@ -428,12 +428,21 @@ class TradingBot:
         if last_processed is not None and latest_open <= _utc(last_processed):
             return
 
+        sides = tuple(
+            side
+            for side, enabled in (
+                ("short", self.settings.enable_short_strategy),
+                ("long", self.settings.enable_long_strategy),
+            )
+            if enabled
+        )
         signal = latest_confirmed_signal(
             df15,
             df1h,
             self.params,
             symbol=symbol,
             telemetry=self.state.funnel,
+            sides=sides,
         )
         log_event(
             self.alerts.logger,
@@ -441,6 +450,7 @@ class TradingBot:
             "15m confirmation candle evaluated",
             symbol=symbol,
             outcome=self.state.funnel.last_outcome,
+            side=signal.side if signal else None,
             candle_open=latest_open.isoformat(),
             signal_time=signal.signal_time.isoformat() if signal else None,
         )
@@ -542,30 +552,38 @@ class TradingBot:
         constraints = self.executor.constraints[symbol]
         ticker = await self.executor.fetch_ticker_price(symbol)
         intended = signal.entry_reference
+        side = signal.side
 
-        # Keep the desired maker price below the signal close.  The executor
-        # waits for the market to pull back below this level, which is what makes
-        # a post-only SELL valid; it never submits a marketable post-only order.
-        raw_limit = intended * (1.0 - self.settings.entry_limit_offset_pct)
-        limit_price = round_to_tick(raw_limit, constraints.price_step, rounding="down")
+        # Shorts sell just below the close and wait for a pullback; longs buy
+        # just above the close and wait for a rally. Both remain post-only.
+        offset = self.settings.entry_limit_offset_pct
+        if side == "short":
+            raw_limit = intended * (1.0 - offset)
+            limit_price = round_to_tick(raw_limit, constraints.price_step, rounding="down")
+        else:
+            raw_limit = intended * (1.0 + offset)
+            limit_price = round_to_tick(raw_limit, constraints.price_step, rounding="up")
         if limit_price <= 0:
             await self.alerts.notify(
                 "entry_skipped_price",
                 "could not construct a valid post-only entry price",
                 severity="warning",
                 symbol=symbol,
+                side=side,
                 ticker=ticker,
                 limit_price=limit_price,
             )
             return
 
-        stop_price = self.executor.normalize_stop(symbol, signal.stop_price)
-        if stop_price <= limit_price:
+        stop_price = self.executor.normalize_stop(symbol, signal.stop_price, side)
+        stop_ok = stop_price > limit_price if side == "short" else stop_price < limit_price
+        if not stop_ok:
             await self.alerts.notify(
                 "entry_skipped_stop",
-                "structural stop is not above the planned short entry",
+                f"structural stop is not on the correct side of the planned {side} entry",
                 severity="warning",
                 symbol=symbol,
+                side=side,
                 stop_price=stop_price,
                 limit_price=limit_price,
             )
@@ -576,6 +594,7 @@ class TradingBot:
             entry_price=limit_price,
             stop_price=stop_price,
             constraints=constraints,
+            side=side,
         )
         if not sizing.accepted:
             self._block_entry(
@@ -597,6 +616,7 @@ class TradingBot:
                 qty=sizing.qty,
                 notional=sizing.notional,
                 risk_amount=sizing.risk_amount,
+                side=side,
             )
 
         try:
@@ -605,6 +625,7 @@ class TradingBot:
                 entry_price=limit_price,
                 stop_price=stop_price,
                 constraints=constraints,
+                side=side,
             )
         except Exception as exc:
             self._block_entry(
@@ -620,8 +641,9 @@ class TradingBot:
         log_event(
             self.alerts.logger,
             "entry_submitting",
-            "submitting post-only short entry",
+            f"submitting post-only {side} entry",
             symbol=symbol,
+            side=side,
             qty=sizing.qty,
             limit_price=limit_price,
             stop_price=stop_price,
@@ -630,11 +652,12 @@ class TradingBot:
             risk_pct=sizing.risk_pct,
             signal_time=signal.signal_time.isoformat(),
         )
-        fill = await self.executor.create_post_only_short(
+        fill = await self.executor.create_post_only_entry(
             symbol=symbol,
             qty=sizing.qty,
             intended_price=intended,
             limit_price=limit_price,
+            side=side,
         )
         if fill.limit_timed_out:
             self.state.funnel.record_limit_timeout(symbol=symbol)
@@ -668,6 +691,7 @@ class TradingBot:
                 entry_price=fill.average_price,
                 stop_price=stop_price,
                 constraints=constraints,
+                side=side,
             )
         except Exception as exc:
             await self.alerts.notify(
@@ -693,6 +717,7 @@ class TradingBot:
         trade = Trade(
             id=make_trade_id(),
             symbol=symbol,
+            side=side,
             mode=self.settings.trading_mode,
             status="open",
             signal_id=signal.signal_id,
@@ -700,12 +725,17 @@ class TradingBot:
             opened_at=now,
             signal_entry_reference=signal.entry_reference,
             swing_high=signal.swing_high,
+            swing_low=signal.swing_low,
             sweep_high=signal.sweep_high,
             sweep_low=signal.sweep_low,
             atr=signal.atr,
             upper_wick=signal.upper_wick,
+            lower_wick=signal.lower_wick,
             body=signal.body,
-            wick_body_ratio=signal.upper_wick_body_ratio,
+            wick_body_ratio=(
+                signal.upper_wick_body_ratio if side == "short" else signal.lower_wick_body_ratio
+            ),
+            close_position=signal.close_position,
             confirmation_mode=signal.confirmation_mode,
             sweep_volume_ratio=signal.sweep_volume_ratio,
             confirmation_volume_ratio=signal.confirmation_volume_ratio,
@@ -714,7 +744,15 @@ class TradingBot:
             entry_price=fill.average_price,
             entry_fee=entry_fee,
             entry_was_maker=not fill.used_market,
-            entry_slippage_cost=max(0.0, (fill.average_price - signal.entry_reference) * plan.qty),
+            entry_slippage_cost=max(
+                0.0,
+                (
+                    (signal.entry_reference - fill.average_price)
+                    if side == "short"
+                    else (fill.average_price - signal.entry_reference)
+                )
+                * plan.qty,
+            ),
             qty=plan.qty,
             remaining_qty=plan.qty,
             initial_stop=stop_price,
@@ -755,8 +793,9 @@ class TradingBot:
         log_event(
             self.alerts.logger,
             "entry_executed",
-            "short entry filled",
+            f"{side} entry filled",
             symbol=symbol,
+            side=side,
             trade_id=trade.id,
             qty=trade.qty,
             entry_price=trade.entry_price,
@@ -769,6 +808,7 @@ class TradingBot:
                 symbol=symbol,
                 qty=trade.remaining_qty,
                 stop_price=trade.stop_price,
+                side=side,
             )
             trade.sl_order_id = str(stop_order.get("id") or "")
             if not trade.sl_order_id:
@@ -792,6 +832,7 @@ class TradingBot:
                 symbol=symbol,
                 qty=trade.tp1_qty,
                 price=trade.tp1_price,
+                side=side,
             )
             trade.tp1_order_id = str(tp1.get("id") or "")
         except Exception as exc:
@@ -801,6 +842,7 @@ class TradingBot:
                 symbol=symbol,
                 qty=trade.tp2_qty,
                 price=trade.tp2_price,
+                side=side,
             )
             trade.tp2_order_id = str(tp2.get("id") or "")
         except Exception as exc:
@@ -818,6 +860,7 @@ class TradingBot:
         self.store.save(self.state)
         await self.alerts.entry(
             symbol=symbol,
+            side=side,
             trade_id=trade.id,
             qty=trade.qty,
             entry_price=trade.entry_price,
@@ -949,6 +992,21 @@ class TradingBot:
             await self._handle_flat_trade(trade, fills, now)
             return
 
+        if position.side and position.side.lower() != trade.side:
+            trade.needs_review = True
+            trade.notes.append(
+                f"exchange position side {position.side!r} does not match trade side "
+                f"{trade.side!r} at {now.isoformat()}"
+            )
+            await self.alerts.notify(
+                "position_side_mismatch",
+                "exchange position side does not match the tracked trade",
+                severity="critical",
+                symbol=trade.symbol,
+                trade_id=trade.id,
+                expected_side=trade.side,
+                exchange_side=position.side,
+            )
         if position.mark_price > 0:
             trade.last_mark_price = position.mark_price
             trade.observe_price(position.mark_price)
@@ -1106,6 +1164,7 @@ class TradingBot:
                 symbol=trade.symbol,
                 qty=trade.remaining_qty,
                 stop_price=trade.breakeven_price,
+                side=trade.side,
             )
             trade.be_stop_order_id = str(be_order.get("id") or "")
             if not trade.be_stop_order_id:
@@ -1124,6 +1183,7 @@ class TradingBot:
         self.store.save(self.state)
         await self.alerts.tp1(
             symbol=trade.symbol,
+            side=trade.side,
             trade_id=trade.id,
             price=price,
             qty=qty,
@@ -1134,7 +1194,9 @@ class TradingBot:
     async def _ensure_stop(self, trade: Trade, open_orders: list[OrderSnapshot]) -> None:
         expected = trade.breakeven_price if trade.tp1_hit else trade.stop_price
         expected_id = trade.be_stop_order_id if trade.tp1_hit else trade.sl_order_id
-        candidate = _find_open_stop(open_orders, trade.symbol, expected, expected_id)
+        candidate = _find_open_stop(
+            open_orders, trade.symbol, expected, expected_id, side=trade.side
+        )
         if candidate is not None:
             if trade.tp1_hit:
                 trade.be_stop_order_id = candidate.id
@@ -1169,6 +1231,7 @@ class TradingBot:
                 symbol=trade.symbol,
                 qty=trade.remaining_qty,
                 stop_price=expected,
+                side=trade.side,
             )
             order_id = str(stop_order.get("id") or "")
             if not order_id:
@@ -1208,7 +1271,9 @@ class TradingBot:
         order_id = trade.tp1_order_id if is_tp1 else trade.tp2_order_id
         if qty <= 0:
             return
-        existing = _find_open_limit_buy(open_orders, trade.symbol, price, order_id)
+        existing = _find_open_limit_exit(
+            open_orders, trade.symbol, price, order_id, side=trade.side
+        )
         if existing is not None:
             if is_tp1:
                 trade.tp1_order_id = existing.id
@@ -1220,7 +1285,9 @@ class TradingBot:
             if current is not None and _is_open_status(current.status):
                 return
         try:
-            order = await self.executor.place_take_profit(symbol=trade.symbol, qty=qty, price=price)
+            order = await self.executor.place_take_profit(
+                symbol=trade.symbol, qty=qty, price=price, side=trade.side
+            )
             new_id = str(order.get("id") or "")
             if is_tp1:
                 trade.tp1_order_id = new_id
@@ -1275,6 +1342,7 @@ class TradingBot:
 
         data = {
             "symbol": trade.symbol,
+            "side": trade.side,
             "trade_id": trade.id,
             "reason": reason,
             "entry_price": trade.entry_price,
@@ -1371,7 +1439,8 @@ class TradingBot:
     ) -> None:
         slippage_cost = 0.0
         if reference_price is not None and reference_price > 0:
-            slippage_cost = max(0.0, (price - reference_price) * qty)
+            adverse = price - reference_price if trade.side == "short" else reference_price - price
+            slippage_cost = max(0.0, adverse * qty)
         trade.observe_price(price)
         trade.add_exit(
             ExitFill(
@@ -1700,12 +1769,15 @@ def _find_open_stop(
     symbol: str,
     expected_price: float,
     preferred_id: str | None,
+    *,
+    side: str = "short",
 ) -> OrderSnapshot | None:
+    expected_side = "buy" if side == "short" else "sell"
     candidates = [
         order
         for order in orders
         if order.symbol == symbol
-        and order.side.lower() == "buy"
+        and order.side.lower() == expected_side
         and order.reduce_only
         and order.is_stop
         and order.is_open
@@ -1720,17 +1792,20 @@ def _find_open_stop(
     return None
 
 
-def _find_open_limit_buy(
+def _find_open_limit_exit(
     orders: Iterable[OrderSnapshot],
     symbol: str,
     price: float,
     preferred_id: str | None,
+    *,
+    side: str = "short",
 ) -> OrderSnapshot | None:
+    expected_side = "buy" if side == "short" else "sell"
     candidates = [
         order
         for order in orders
         if order.symbol == symbol
-        and order.side.lower() == "buy"
+        and order.side.lower() == expected_side
         and order.reduce_only
         and not order.is_stop
         and order.is_open
@@ -1785,7 +1860,7 @@ def _utc(value: datetime) -> datetime:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Resistance Sweep & Candle Suppression short-only bot"
+        description="Resistance Sweep & Candle Suppression long/short bot"
     )
     parser.add_argument(
         "--check",

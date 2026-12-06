@@ -10,6 +10,7 @@ from risk_manager import (
     RiskManager,
     ceil_to_step,
     floor_to_step,
+    normalized_stop_for_long,
     round_to_tick,
 )
 
@@ -86,6 +87,46 @@ def test_exit_plan_partial_and_breakeven() -> None:
     assert plan.tp2_qty == pytest.approx(5.0)
     assert plan.breakeven_price < plan.entry_price
     assert plan.breakeven_price > plan.tp1_price
+
+
+def test_long_size_and_exit_plan_are_mirror_image() -> None:
+    sizing = manager().size_position(
+        equity_usdt=1_000.0,
+        entry_price=100.0,
+        stop_price=99.0,
+        constraints=CONSTRAINTS,
+        side="long",
+    )
+    assert sizing.accepted
+    assert sizing.risk_amount == pytest.approx(10.0)
+    assert sizing.qty == pytest.approx(10.0)
+
+    plan = manager().build_exit_plan(
+        qty=10.0,
+        entry_price=100.0,
+        stop_price=99.0,
+        constraints=CONSTRAINTS,
+        side="long",
+    )
+    assert plan.side == "long"
+    assert plan.tp1_price == pytest.approx(101.5)
+    assert plan.tp2_price == pytest.approx(102.8)
+    assert plan.stop_price < plan.entry_price < plan.tp1_price < plan.tp2_price
+    assert plan.breakeven_price > plan.entry_price
+    assert plan.breakeven_price < plan.tp1_price
+    assert normalized_stop_for_long(99.04, 0.1) == pytest.approx(99.0)
+
+
+def test_long_rejects_stop_above_entry() -> None:
+    result = manager().size_position(
+        equity_usdt=1_000.0,
+        entry_price=100.0,
+        stop_price=101.0,
+        constraints=CONSTRAINTS,
+        side="long",
+    )
+    assert not result.accepted
+    assert "long" in (result.reason or "")
 
 
 def test_precision_helpers_never_increase_short_stop() -> None:

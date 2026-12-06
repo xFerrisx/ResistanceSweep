@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import (
+    AliasChoices,
     Field,
     SecretStr,
     computed_field,
@@ -36,6 +37,7 @@ DEFAULT_SYMBOLS = ("BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT")
 
 TradingMode = Literal["demo", "live", "backtest"]
 ConfirmationMode = Literal["volume_bearish", "break_low", "either"]
+LongConfirmationMode = Literal["volume_bullish", "break_high", "either"]
 OrphanPolicy = Literal["flatten", "halt"]
 
 
@@ -94,9 +96,15 @@ class Settings(BaseSettings):
     upper_wick_body_mult: float = Field(default=2.0, ge=1.0, le=20.0)
     close_position_max: float = Field(default=0.35, gt=0.0, le=1.0)
     confirmation_mode: ConfirmationMode = "volume_bearish"
+    lower_wick_body_mult: float = Field(default=2.0, ge=1.0, le=20.0)
+    close_position_min: float = Field(default=0.65, ge=0.0, lt=1.0)
+    long_confirmation_mode: LongConfirmationMode = "break_high"
     sweep_volume_mult: float = Field(default=1.3, ge=1.0, le=10.0)
     break_low_volume_mult: float = Field(default=1.0, ge=1.0, le=10.0)
+    break_high_volume_mult: float = Field(default=1.0, ge=1.0, le=10.0)
     stop_atr_buffer: float = Field(default=0.5, ge=0.0, le=5.0)
+    enable_short_strategy: bool = True
+    enable_long_strategy: bool = True
     # Extra guard against chasing a signal that was generated long ago (restart).
     max_signal_age_seconds: int = Field(default=120, ge=0, le=3_600)
 
@@ -112,7 +120,12 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ risk
     risk_per_trade: float = Field(default=0.01, gt=0.0, le=0.1)
     max_leverage: int = Field(default=3, ge=1, le=3)
-    max_concurrent_shorts: int = Field(default=2, ge=1, le=10)
+    max_concurrent_positions: int = Field(
+        default=2,
+        ge=1,
+        le=10,
+        validation_alias=AliasChoices("MAX_CONCURRENT_POSITIONS", "MAX_CONCURRENT_SHORTS"),
+    )
     tp1_r_multiple: float = Field(default=1.5, gt=0.0, le=20.0)
     tp2_r_multiple: float = Field(default=2.8, gt=0.0, le=50.0)
     tp1_fraction: float = Field(default=0.5, gt=0.0, lt=1.0)
@@ -220,6 +233,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_cross_fields(self) -> Settings:
+        if not self.enable_short_strategy and not self.enable_long_strategy:
+            raise ValueError(
+                "At least one of ENABLE_SHORT_STRATEGY / ENABLE_LONG_STRATEGY must be true"
+            )
         if self.tp1_r_multiple >= self.tp2_r_multiple:
             raise ValueError("TP1 R-multiple must be lower than TP2 R-multiple")
         if self.tp1_fraction != 0.5:
@@ -281,8 +298,12 @@ class Settings(BaseSettings):
             "upper_wick_body_mult": self.upper_wick_body_mult,
             "close_position_max": self.close_position_max,
             "confirmation_mode": self.confirmation_mode,
+            "lower_wick_body_mult": self.lower_wick_body_mult,
+            "close_position_min": self.close_position_min,
+            "long_confirmation_mode": self.long_confirmation_mode,
             "sweep_volume_mult": self.sweep_volume_mult,
             "break_low_volume_mult": self.break_low_volume_mult,
+            "break_high_volume_mult": self.break_high_volume_mult,
             "stop_atr_buffer": self.stop_atr_buffer,
             "tp1_r_multiple": self.tp1_r_multiple,
             "tp2_r_multiple": self.tp2_r_multiple,
@@ -302,7 +323,9 @@ class Settings(BaseSettings):
             "htf_timeframe": self.htf_timeframe,
             "risk_per_trade": self.risk_per_trade,
             "max_leverage": self.max_leverage,
-            "max_concurrent_shorts": self.max_concurrent_shorts,
+            "max_concurrent_positions": self.max_concurrent_positions,
+            "enable_short_strategy": self.enable_short_strategy,
+            "enable_long_strategy": self.enable_long_strategy,
             "daily_drawdown_limit": self.daily_drawdown_limit,
             "max_consecutive_losses": self.max_consecutive_losses,
             "state_file": str(self.resolved_state_file()),

@@ -6,7 +6,7 @@ import pandas as pd
 
 from backtest import Backtester
 from config import Settings
-from tests.synthetic import make_frames
+from tests.synthetic import make_frames, make_long_frames
 
 
 def settings() -> Settings:
@@ -34,6 +34,36 @@ def test_backtest_executes_partial_take_profits() -> None:
     assert result.metrics["win_rate_pct"] == 100.0
     assert result.metrics["max_drawdown_pct"] >= 0
     assert result.metrics["expectancy_r"] > 0
+
+
+def test_backtest_executes_long_take_profits() -> None:
+    frame, htf = make_long_frames(continuation=True)
+    long_only = Settings(
+        trading_mode="backtest",
+        enable_short_strategy=False,
+        enable_long_strategy=True,
+        _env_file=None,
+    )
+    engine = Backtester(
+        settings=long_only,
+        frames={"BTC/USDT:USDT": {"15m": frame, "1h": htf}},
+        symbols=["BTC/USDT:USDT"],
+    )
+    result = engine.run()
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.side == "long"
+    assert trade.close_reason == "take_profit_2"
+    assert trade.tp1_hit
+    assert [fill.reason for fill in trade.exits] == ["tp1", "take_profit_2"]
+    assert trade.realized_pnl > 0
+    assert trade.initial_stop < trade.entry_price < trade.tp1_price < trade.tp2_price
+    assert trade.stop_price >= trade.entry_price
+    assert trade.entry_was_maker
+    assert result.metrics["long_trades"] == 1
+    assert result.metrics["short_trades"] == 0
+    assert result.metrics["long_win_rate_pct"] == 100.0
 
 
 def test_backtest_is_deterministic_and_saves_artifacts(tmp_path) -> None:

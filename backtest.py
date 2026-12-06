@@ -1,22 +1,23 @@
-"""Event-driven backtester for the 15m resistance-sweep strategy.
+"""Event-driven backtester for the 15m long/short liquidity-sweep strategies.
 
 Execution model
 ---------------
 * Signals are generated only from closed confirmation candles and are queued for
   the next 15m bar.  No later candle influences an earlier decision.
-* A post-only SELL must rest above the current market.  The backtest therefore
-  fills the maker entry only when the next bar opens below the desired limit and
-  subsequently trades up through it.  When that does not happen, a market
-  fallback is simulated at the next bar's open, but only if it is within
-  ``MAX_SLIPPAGE_PCT`` of the signal price.
+* A post-only SELL rests above the current market and a post-only BUY rests
+  below it. The backtest fills the maker entry only when the next bar opens on
+  the correct side of the limit and subsequently trades through it. When that
+  does not happen, a market fallback is simulated at the next bar's open, but
+  only if it is within ``MAX_SLIPPAGE_PCT`` of the signal price.
 * Exit resolution is deliberately pessimistic: if a bar touches both the stop
   and a take-profit, the stop is assumed to have been hit first.  This avoids
   optimistic same-bar assumptions and is important when tuning on 15m data.
 * Fees are maker on resting entries and take-profits, taker on market fallbacks
   and stop exits.  Slippage is applied against the position on taker fills.
 
-The simulator handles a portfolio across symbols, including the two-position
-cap, 24h rolling drawdown halt, and consecutive-stop-out cooldown.
+The simulator handles a portfolio across symbols and sides, including the
+configured position cap, 24h rolling drawdown halt, and consecutive-stop-out
+cooldown.
 """
 
 from __future__ import annotations
@@ -43,7 +44,7 @@ from risk_manager import (
     RiskConfig,
     RiskManager,
     estimated_fee,
-    normalized_stop_for_short,
+    normalized_stop_for_side,
     round_to_tick,
 )
 from state_store import ExitFill, Trade
@@ -121,6 +122,14 @@ class Backtester:
         self.start = _utc(start) if start else None
         self.end = _utc(end) if end else None
         self.params = StrategyParams(**settings.strategy_params())
+        self.sides = tuple(
+            side
+            for side, enabled in (
+                ("short", settings.enable_short_strategy),
+                ("long", settings.enable_long_strategy),
+            )
+            if enabled
+        )
         self.risk = RiskManager(RiskConfig.from_settings(settings))
 
         self.constraints = {
@@ -197,6 +206,7 @@ class Backtester:
                 symbol=symbol,
                 telemetry=self.funnel,
                 telemetry_from=(pd.Timestamp(self.start) if self.start else None),
+                sides=self.sides,
             )
             self._signals[symbol] = {signal.signal_time: signal for signal in signals}
 
@@ -268,7 +278,7 @@ class Backtester:
             if block_reason is not None:
                 self.funnel.record_block(block_reason, symbol=symbol)
                 continue
-            if len(self.positions) + len(self.pending) >= self.settings.max_concurrent_shorts:
+            if len(self.positions) + len(self.pending) >= self.settings.max_concurrent_positions:
                 self.funnel.record_block("max_positions", symbol=symbol)
                 continue
             self.pending[symbol] = _PendingEntry(signal=signal, target_time=next_target)
@@ -291,23 +301,36 @@ class Backtester:
         now: datetime,
     ) -> None:
         symbol = signal.symbol
+        side = signal.side
         constraints = self.constraints[symbol]
         open_price = float(bar["open"])
         high = float(bar["high"])
+        low = float(bar["low"])
         intended = signal.entry_reference
         max_slip = self.settings.max_slippage_pct
 
-        limit = round_to_tick(
-            intended * (1.0 - self.settings.entry_limit_offset_pct),
-            constraints.price_step,
-            rounding="down",
-        )
-        stop = normalized_stop_for_short(signal.stop_price, constraints.price_step)
-        if stop <= limit:
+        if side == "short":
+            limit = round_to_tick(
+                intended * (1.0 - self.settings.entry_limit_offset_pct),
+                constraints.price_step,
+                rounding="down",
+            )
+        else:
+            limit = round_to_tick(
+                intended * (1.0 + self.settings.entry_limit_offset_pct),
+                constraints.price_step,
+                rounding="up",
+            )
+        stop = normalized_stop_for_side(signal.stop_price, constraints.price_step, side)
+        if (side == "short" and stop <= limit) or (side == "long" and stop >= limit):
             self.funnel.record_block("sizing", symbol=symbol)
             return
 
-        maker_fill = open_price < limit <= high
+        # A resting post-only short fills when price trades up through its
+        # limit; a resting post-only long fills when price trades down through
+        # its limit. Both require the open to be on the correct side of the
+        # resting order.
+        maker_fill = open_price < limit <= high if side == "short" else low <= limit < open_price
         if maker_fill:
             entry_price = limit
             was_maker = True
@@ -315,7 +338,8 @@ class Backtester:
             # Approximately the 60-second fallback: use the bar open; never use
             # the bar's later close to decide an entry at that close.
             self.funnel.record_limit_timeout(symbol=symbol)
-            entry_price = open_price * (1.0 + self.settings.backtest_slippage_pct)
+            slip = self.settings.backtest_slippage_pct
+            entry_price = open_price * (1.0 - slip if side == "short" else 1.0 + slip)
             was_maker = False
             if abs(open_price - intended) / intended > max_slip:
                 self.funnel.record_entry_not_filled(symbol=symbol)
@@ -332,6 +356,7 @@ class Backtester:
             entry_price=entry_price,
             stop_price=stop,
             constraints=constraints,
+            side=side,
         )
         if not sizing.accepted:
             self.funnel.record_block("sizing", symbol=symbol)
@@ -342,6 +367,7 @@ class Backtester:
                 entry_price=entry_price,
                 stop_price=stop,
                 constraints=constraints,
+                side=side,
             )
         except Exception:
             self.funnel.record_block("sizing", symbol=symbol)
@@ -355,6 +381,7 @@ class Backtester:
         trade = Trade(
             id=f"bt-{self._trade_counter:06d}",
             symbol=symbol,
+            side=side,
             mode="backtest",
             status="open",
             signal_id=signal.signal_id,
@@ -362,12 +389,17 @@ class Backtester:
             opened_at=now,
             signal_entry_reference=signal.entry_reference,
             swing_high=signal.swing_high,
+            swing_low=signal.swing_low,
             sweep_high=signal.sweep_high,
             sweep_low=signal.sweep_low,
             atr=signal.atr,
             upper_wick=signal.upper_wick,
+            lower_wick=signal.lower_wick,
             body=signal.body,
-            wick_body_ratio=signal.upper_wick_body_ratio,
+            wick_body_ratio=(
+                signal.upper_wick_body_ratio if side == "short" else signal.lower_wick_body_ratio
+            ),
+            close_position=signal.close_position,
             confirmation_mode=signal.confirmation_mode,
             sweep_volume_ratio=signal.sweep_volume_ratio,
             confirmation_volume_ratio=signal.confirmation_volume_ratio,
@@ -376,12 +408,16 @@ class Backtester:
             entry_price=entry_price,
             entry_fee=entry_fee,
             entry_was_maker=was_maker,
-            entry_slippage_cost=max(0.0, (entry_price - intended) * sizing.qty),
+            entry_slippage_cost=max(
+                0.0,
+                ((intended - entry_price) if side == "short" else (entry_price - intended))
+                * sizing.qty,
+            ),
             qty=sizing.qty,
             remaining_qty=sizing.qty,
             initial_stop=stop,
             stop_price=stop,
-            stop_distance=stop - entry_price,
+            stop_distance=(stop - entry_price if side == "short" else entry_price - stop),
         )
         try:
             plan = self.risk.build_exit_plan(
@@ -389,6 +425,7 @@ class Backtester:
                 entry_price=entry_price,
                 stop_price=stop,
                 constraints=constraints,
+                side=side,
             )
         except Exception:
             return
@@ -417,10 +454,15 @@ class Backtester:
         trade.observe_price(low)
 
         # Pessimistic resolution: the stop wins if both sides are touched.
-        if high >= trade.stop_price:
+        stop_touched = (
+            high >= trade.stop_price if trade.side == "short" else low <= trade.stop_price
+        )
+        if stop_touched:
             reference = trade.stop_price
-            fill = max(reference, open_price)
-            fill *= 1.0 + self.settings.backtest_slippage_pct
+            if trade.side == "short":
+                fill = max(reference, open_price) * (1.0 + self.settings.backtest_slippage_pct)
+            else:
+                fill = min(reference, open_price) * (1.0 - self.settings.backtest_slippage_pct)
             reason = "stop_loss" if not trade.tp1_hit else "breakeven_stop"
             self._exit_remainder(
                 trade,
@@ -433,7 +475,8 @@ class Backtester:
             self._close_trade(trade, reason=reason, now=close_time)
             return
 
-        if not trade.tp1_hit and low <= trade.tp1_price:
+        tp1_touched = low <= trade.tp1_price if trade.side == "short" else high >= trade.tp1_price
+        if not trade.tp1_hit and tp1_touched:
             qty = min(trade.tp1_qty, trade.remaining_qty)
             self._add_exit(
                 trade,
@@ -451,10 +494,15 @@ class Backtester:
                 return
             # Pessimistic same-bar path after TP1: if the bar also traded back
             # above the new breakeven stop, assume the stop was hit before TP2.
-            if high >= trade.stop_price:
+            be_touched = (
+                high >= trade.stop_price if trade.side == "short" else low <= trade.stop_price
+            )
+            if be_touched:
                 reference = trade.stop_price
-                fill = max(reference, open_price)
-                fill *= 1.0 + self.settings.backtest_slippage_pct
+                if trade.side == "short":
+                    fill = max(reference, open_price) * (1.0 + self.settings.backtest_slippage_pct)
+                else:
+                    fill = min(reference, open_price) * (1.0 - self.settings.backtest_slippage_pct)
                 self._exit_remainder(
                     trade,
                     price=fill,
@@ -466,7 +514,8 @@ class Backtester:
                 self._close_trade(trade, reason="breakeven_stop", now=close_time)
                 return
 
-        if trade.tp1_hit and low <= trade.tp2_price:
+        tp2_touched = low <= trade.tp2_price if trade.side == "short" else high >= trade.tp2_price
+        if trade.tp1_hit and tp2_touched:
             self._exit_remainder(
                 trade,
                 price=trade.tp2_price,
@@ -514,10 +563,12 @@ class Backtester:
             return
         rate = self.settings.backtest_taker_fee if taker else self.settings.backtest_maker_fee
         fee = estimated_fee(price=price, qty=qty, rate=rate)
-        self.cash += (trade.entry_price - price) * qty - fee
+        direction = 1.0 if trade.side == "short" else -1.0
+        self.cash += (trade.entry_price - price) * qty * direction - fee
         slippage_cost = 0.0
         if reference_price is not None and reference_price > 0:
-            slippage_cost = max(0.0, (price - reference_price) * qty)
+            adverse = price - reference_price if trade.side == "short" else reference_price - price
+            slippage_cost = max(0.0, adverse * qty)
         trade.add_exit(
             ExitFill(
                 price=price,
@@ -569,7 +620,10 @@ class Backtester:
             row = self._row_asof(symbol, pd.Timestamp(close_time - self.params.entry_delta))
             if row is None:
                 continue
-            unrealized += (trade.entry_price - float(row["close"])) * trade.remaining_qty
+            direction = 1.0 if trade.side == "short" else -1.0
+            unrealized += (
+                (trade.entry_price - float(row["close"])) * trade.remaining_qty * direction
+            )
         self.equity = self.cash + unrealized
         self.equity_history.append((close_time, self.equity))
         cutoff = close_time - timedelta(hours=48)
@@ -620,7 +674,8 @@ class Backtester:
                     continue
                 row = self._row_asof(symbol, pd.Timestamp(close_time - self.params.entry_delta))
                 reference = float(row["close"]) if row is not None else trade.entry_price
-                price = reference * (1.0 + self.settings.backtest_slippage_pct)
+                slip = self.settings.backtest_slippage_pct
+                price = reference * (1.0 - slip if trade.side == "short" else 1.0 + slip)
                 self._exit_remainder(
                     trade,
                     price=price,
@@ -652,7 +707,8 @@ class Backtester:
         for symbol, trade in list(self.positions.items()):
             row = self._row_asof(symbol, last_time)
             reference = float(row["close"]) if row is not None else trade.entry_price
-            price = reference * (1.0 + self.settings.backtest_slippage_pct)
+            slip = self.settings.backtest_slippage_pct
+            price = reference * (1.0 - slip if trade.side == "short" else 1.0 + slip)
             self._exit_remainder(
                 trade,
                 price=price,
@@ -731,6 +787,10 @@ class Backtester:
             "final_equity": round(final, 8),
             "total_return_pct": round(total_return_pct, 4),
             "trades": len(self.closed_trades),
+            "short_trades": sum(1 for trade in self.closed_trades if trade.side == "short"),
+            "long_trades": sum(1 for trade in self.closed_trades if trade.side == "long"),
+            "short_win_rate_pct": _side_win_rate(self.closed_trades, "short"),
+            "long_win_rate_pct": _side_win_rate(self.closed_trades, "long"),
             "wins": len(wins),
             "losses": len(losses),
             "win_rate_pct": round(
@@ -750,11 +810,23 @@ class Backtester:
             "end": str(equity_curve["timestamp"].iloc[-1]) if not equity_curve.empty else None,
             "symbols": self.symbols,
             "confirmation_mode": self.params.confirmation_mode,
+            "long_confirmation_mode": self.params.long_confirmation_mode,
+            "sides": list(self.sides),
             "maker_fee": self.settings.backtest_maker_fee,
             "taker_fee": self.settings.backtest_taker_fee,
             "slippage_pct": self.settings.backtest_slippage_pct,
         }
         return metrics
+
+
+def _side_win_rate(trades: list[Trade], side: str) -> float:
+    selected = [trade for trade in trades if trade.side == side]
+    if not selected:
+        return 0.0
+    return round(
+        sum(1 for trade in selected if trade.realized_pnl > 0) / len(selected) * 100.0,
+        4,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -765,6 +837,7 @@ class Backtester:
 TRADE_LOG_COLUMNS = [
     "trade_id",
     "symbol",
+    "side",
     "signal_time",
     "opened_at",
     "closed_at",
@@ -782,12 +855,15 @@ TRADE_LOG_COLUMNS = [
     "needs_review",
     "signal_entry_reference",
     "swing_high",
+    "swing_low",
     "sweep_high",
     "sweep_low",
     "atr",
     "upper_wick",
+    "lower_wick",
     "body",
     "wick_body_ratio",
+    "close_position",
     "confirmation_mode",
     "sweep_volume_ratio",
     "confirmation_volume_ratio",
@@ -816,6 +892,7 @@ def _trade_log(trades: Iterable[Trade]) -> pd.DataFrame:
             {
                 "trade_id": trade.id,
                 "symbol": trade.symbol,
+                "side": trade.side,
                 "signal_time": trade.signal_time,
                 "opened_at": trade.opened_at,
                 "closed_at": trade.closed_at,
@@ -833,12 +910,15 @@ def _trade_log(trades: Iterable[Trade]) -> pd.DataFrame:
                 "needs_review": trade.needs_review,
                 "signal_entry_reference": trade.signal_entry_reference,
                 "swing_high": trade.swing_high,
+                "swing_low": trade.swing_low,
                 "sweep_high": trade.sweep_high,
                 "sweep_low": trade.sweep_low,
                 "atr": trade.atr,
                 "upper_wick": trade.upper_wick,
+                "lower_wick": trade.lower_wick,
                 "body": trade.body,
                 "wick_body_ratio": trade.wick_body_ratio,
+                "close_position": trade.close_position,
                 "confirmation_mode": trade.confirmation_mode,
                 "sweep_volume_ratio": trade.sweep_volume_ratio,
                 "confirmation_volume_ratio": trade.confirmation_volume_ratio,

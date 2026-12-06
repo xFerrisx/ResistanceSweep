@@ -131,6 +131,13 @@
     }
     .outcome.signal { color: var(--green); border-color: rgba(52, 211, 153, .35); background: rgba(52, 211, 153, .07); }
     .outcome.warn { color: var(--amber); border-color: rgba(251, 191, 36, .3); background: rgba(251, 191, 36, .06); }
+    .side-badge {
+      font-family: var(--mono); font-size: 9px; font-weight: 800; letter-spacing: .8px;
+      padding: 3px 6px; border-radius: 5px; border: 1px solid var(--border);
+      color: var(--muted); background: #0b121a;
+    }
+    .side-badge.long { color: var(--green); border-color: rgba(52, 211, 153, .35); }
+    .side-badge.short { color: var(--red); border-color: rgba(248, 113, 113, .35); }
     .sym-meta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 7px; font-family: var(--mono); font-size: 10px; color: var(--dim); }
     .position-box { margin-top: 10px; border-top: 1px solid var(--border-soft); padding-top: 9px; }
     .pos-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px 10px; }
@@ -443,6 +450,7 @@
     if (event.symbol) bits.push(`<span class="sym">${esc(event.symbol)}</span>`);
     if (event.message) bits.push(`<span>${esc(event.message)}</span>`);
     const why = [];
+    if (event.side) why.push(`side=${event.side}`);
     if (event.outcome) why.push(`outcome=${event.outcome}`);
     if (event.reason) why.push(`reason=${event.reason}`);
     if (event.qty !== undefined) why.push(`qty=${amount(event.qty)}`);
@@ -488,7 +496,7 @@
     $("netPnl").className = "value " + (net >= 0 ? "positive" : "negative");
     $("netPnlSub").textContent = `${signedPct(daily.net_pnl_pct)} · daily`;
     $("winRate").textContent = pct(status.win_rate_pct);
-    $("positions").textContent = `${positions.open_count ?? 0} / ${positions.max ?? risk.max_concurrent_shorts ?? 0}`;
+    $("positions").textContent = `${positions.open_count ?? 0} / ${positions.max ?? risk.max_concurrent_positions ?? 0}`;
     $("positionsSub").textContent = `${status.pending_orders ? status.pending_orders.length : 0} tracked orders`;
     const dd = Number(daily.drawdown_pct || 0);
     const limit = Number(daily.limit_pct || (risk.daily_drawdown_limit_pct || 3));
@@ -510,6 +518,7 @@
       const outcomeCls = outcomeClass(outcome);
       const posHtml = pos ? `
         <div class="position-box">
+          <div style="margin-bottom:7px;"><span class="side-badge ${esc(pos.side)}">${esc(String(pos.side || "short").toUpperCase())}</span></div>
           <div class="pos-grid">
             <div class="pos-item"><span class="k">Entry</span><span class="v">${amount(pos.entry_price)}</span></div>
             <div class="pos-item"><span class="k">Stop</span><span class="v">${amount(pos.stop_price)}</span></div>
@@ -528,7 +537,10 @@
             <div class="symbol-name">${esc(item.base || item.symbol)}</div>
             <div class="symbol-base">${esc(item.symbol)}</div>
           </div>
-          <span class="outcome ${outcomeCls}">${esc(outcomeText)}</span>
+          <div style="display:flex;gap:5px;align-items:center;">
+            ${item.latest_side ? `<span class="side-badge ${esc(item.latest_side)}">${esc(String(item.latest_side).toUpperCase())}</span>` : ""}
+            <span class="outcome ${outcomeCls}">${esc(outcomeText)}</span>
+          </div>
         </div>
         <div class="sym-meta">
           <span>candle ${esc(shortDateTime(item.latest_candle))}</span>

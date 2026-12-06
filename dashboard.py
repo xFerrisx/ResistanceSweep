@@ -118,6 +118,7 @@ class DashboardService:
             if not latest and state is not None and state.funnel.last_symbol == symbol:
                 latest = {
                     "outcome": state.funnel.last_outcome,
+                    "side": None,
                     "ts": (
                         state.funnel.last_evaluation_at.isoformat()
                         if state.funnel.last_evaluation_at
@@ -130,6 +131,7 @@ class DashboardService:
                     "base": symbol.split("/", 1)[0],
                     "latest_candle": latest.get("candle_open"),
                     "latest_outcome": latest.get("outcome"),
+                    "latest_side": latest.get("side"),
                     "latest_event_at": latest.get("ts"),
                     "position": positions_by_symbol.get(symbol),
                     "orders": orders_by_symbol.get(symbol, []),
@@ -158,7 +160,7 @@ class DashboardService:
             "win_rate_pct": round(win_rate, 2),
             "positions": {
                 "open_count": len(open_positions),
-                "max": self.settings.max_concurrent_shorts,
+                "max": self.settings.max_concurrent_positions,
                 "items": open_positions,
             },
             "pending_orders": pending_orders,
@@ -303,7 +305,9 @@ class DashboardService:
         return {
             "risk_per_trade": self.settings.risk_per_trade,
             "max_leverage": self.settings.max_leverage,
-            "max_concurrent_shorts": self.settings.max_concurrent_shorts,
+            "max_concurrent_positions": self.settings.max_concurrent_positions,
+            "enable_short_strategy": self.settings.enable_short_strategy,
+            "enable_long_strategy": self.settings.enable_long_strategy,
             "daily_drawdown_limit": self.settings.daily_drawdown_limit,
             "daily_drawdown_limit_pct": self.settings.daily_drawdown_limit * 100.0,
             "max_consecutive_losses": self.settings.max_consecutive_losses,
@@ -566,6 +570,7 @@ def _trade_payloads(state: BotState) -> tuple[list[dict[str, Any]], list[dict[st
                 {
                     "id": trade.entry_order_id,
                     "symbol": trade.symbol,
+                    "side": trade.side,
                     "kind": "entry",
                     "price": trade.signal_entry_reference,
                     "qty": trade.qty,
@@ -583,6 +588,7 @@ def _trade_payload(trade: Any) -> dict[str, Any]:
             {
                 "id": trade.sl_order_id,
                 "symbol": trade.symbol,
+                "side": trade.side,
                 "kind": "stop_loss",
                 "price": trade.stop_price,
                 "qty": trade.remaining_qty,
@@ -595,6 +601,7 @@ def _trade_payload(trade: Any) -> dict[str, Any]:
             {
                 "id": trade.be_stop_order_id,
                 "symbol": trade.symbol,
+                "side": trade.side,
                 "kind": "breakeven_stop",
                 "price": trade.breakeven_price,
                 "qty": trade.remaining_qty,
@@ -607,6 +614,7 @@ def _trade_payload(trade: Any) -> dict[str, Any]:
             {
                 "id": trade.tp1_order_id,
                 "symbol": trade.symbol,
+                "side": trade.side,
                 "kind": "tp1",
                 "price": trade.tp1_price,
                 "qty": trade.tp1_qty,
@@ -619,6 +627,7 @@ def _trade_payload(trade: Any) -> dict[str, Any]:
             {
                 "id": trade.tp2_order_id,
                 "symbol": trade.symbol,
+                "side": trade.side,
                 "kind": "tp2",
                 "price": trade.tp2_price,
                 "qty": trade.tp2_qty,
@@ -666,6 +675,7 @@ def _latest_signal_by_symbol(events: list[dict[str, Any]]) -> dict[str, dict[str
         result[symbol] = {
             "candle_open": event.get("candle_open"),
             "outcome": event.get("outcome"),
+            "side": event.get("side"),
             "ts": event.get("ts"),
         }
     return result

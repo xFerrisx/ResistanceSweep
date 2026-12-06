@@ -1,8 +1,13 @@
-# Resistance Sweep & Candle Suppression (short-only)
+# Resistance Sweep & Candle Suppression (long/short)
 
-Production-structured Python 3.11+ implementation of a **15-minute resistance
-sweep + candle suppression** short strategy for Bybit USDT perpetual futures.
-It ships with:
+Production-structured Python 3.11+ implementation of two **15-minute liquidity
+sweep** strategies for Bybit USDT perpetual futures:
+
+* a **short** resistance-sweep + upper-wick suppression strategy, and
+* a mirror-image **long** support-sweep + lower-wick rejection strategy.
+
+Both sides share the same closed-candle, fixed-risk, post-only execution engine
+and run concurrently within one portfolio cap. The bot ships with:
 
 * an async demo/live bot (`ccxt.async_support`),
 * a deterministic portfolio backtester,
@@ -23,10 +28,15 @@ It ships with:
 
 ### Higher-timeframe filter (1H)
 
-A new short is allowed only when the most recent **closed** 1H candle closes
-below its 1H `EMA(200)`.
+* A new **short** is allowed only when the most recent **closed** 1H candle
+  closes below its 1H `EMA(200)`.
+* A new **long** is allowed only when that candle closes above the 1H
+  `EMA(200)`.
 
-### Resistance (15m)
+The two regime filters are mutually exclusive, so one confirmation candle can
+produce at most one side.
+
+### Short: resistance (15m)
 
 The latest confirmed Swing High is found with strict fractal logic:
 
@@ -66,6 +76,38 @@ candle:
 4. **Trend filter** — the last 1H candle closed below its 1H EMA(200) at the
    confirmation time.
 
+### Long: support-sweep mirror (15m)
+
+The long setup mirrors every short rule:
+
+1. **Support detection** — the latest confirmed Swing Low is found with strict
+   fractal logic:
+   ```text
+   low[i] < min(low[i-3 : i])  and  low[i] < min(low[i+1 : i+4])
+   ```
+2. **Liquidity sweep** — the sweep candle low is below `swing_low`, or within
+   `0.15 * ATR(14)` of it, while its close finishes strictly above
+   `swing_low`.
+3. **Lower-wick rejection**
+   ```text
+   lower_wick = min(open, close) - low
+   body       = abs(close - open)
+   range      = high - low
+   lower_wick >= LOWER_WICK_BODY_MULT * body   # default 2.0
+   (close - low) / range >= CLOSE_POSITION_MIN # default 0.65
+   ```
+4. **Bullish confirmation** (`LONG_CONFIRMATION_MODE`, default `break_high`):
+   * sweep volume `>= SWEEP_VOLUME_MULT * SMA(volume, 20)`;
+   * the confirmation candle is bullish;
+   * its high breaks the sweep candle's high;
+   * its volume is at least `BREAK_HIGH_VOLUME_MULT * SMA(volume, 20)`.
+
+   `volume_bullish` relaxes the break-high requirement, while `either` accepts
+   either interpretation. The strict `break_high` default requires both volume
+   expansions and the structural break.
+5. **Trend filter** — the last 1H candle closed above its 1H EMA(200) at the
+   confirmation time.
+
 Only completed confirmation candles produce a signal. The signal time is the
 confirmation candle's **close**, and the entry is attempted during the next
 15-minute interval. No forming candle is ever read.
@@ -73,34 +115,45 @@ confirmation candle's **close**, and the entry is attempted during the next
 ### Entry, stop, and targets
 
 ```text
+# Short
 stop_price    = max(sweep_high, swing_high) + 0.5 * ATR(14)
 stop_distance = stop_price - actual_entry
 tp1_price     = actual_entry - 1.5 * stop_distance   # close 50%
 tp2_price     = actual_entry - 2.8 * stop_distance   # close remaining 50%
 be_sl_price   = actual_entry * (1 - 0.0015)          # after TP1
+
+# Long
+stop_price    = min(sweep_low, swing_low) - 0.5 * ATR(14)
+stop_distance = actual_entry - stop_price
+tp1_price     = actual_entry + 1.5 * stop_distance   # close 50%
+tp2_price     = actual_entry + 2.8 * stop_distance   # close remaining 50%
+be_sl_price   = actual_entry * (1 + 0.0015)          # after TP1
 ```
 
-The stop is a `reduceOnly` stop-market buy. TP1 and TP2 are `reduceOnly` buy
-limits. After TP1 fills, the original stop is canceled and replaced with a
-`reduceOnly` breakeven stop for the remaining quantity.
+For a short, the stop is a `reduceOnly` stop-market buy and the targets are
+`reduceOnly` buy limits. For a long, the stop is a `reduceOnly` stop-market
+sell and the targets are `reduceOnly` sell limits. After TP1 fills, the original
+stop is canceled and replaced with a side-correct breakeven stop for the
+remaining quantity.
 
 ### Post-only entry — exchange-correct behavior
 
-A **post-only SELL must rest above the current market**. A sell limit below the
-current price is marketable and Bybit rejects it as a taker order. The executor
-therefore:
+A **post-only SELL must rest above the current market** and a **post-only BUY
+must rest below it**. The executor therefore:
 
-1. targets `signal_close * (1 - 0.0003)`;
-2. waits (up to 60 seconds) for the market to pull back below that target, which
-   makes the post-only sell valid;
-3. submits the post-only order at the target and waits for a fill;
-4. if unfilled, cancels the remainder and uses a market sell only when the
-   current price is within `0.1%` of the signal price;
+1. targets a short at `signal_close * (1 - 0.0003)` and a long at
+   `signal_close * (1 + 0.0003)`;
+2. waits (up to 60 seconds) for a short price to pull back below the sell target
+   or a long price to rally above the buy target, making the order a valid maker;
+3. submits the post-only order on the correct side and waits for a fill;
+4. if unfilled, cancels the remainder and uses a guarded market sell/buy only
+   when the current price is within `0.1%` of the signal price;
 5. keeps any partial fill and protects it immediately.
 
-This nuance is also modeled in the backtester: a maker entry fills only when the
-bar opens below the target limit and trades up through it; otherwise the
-simulator applies the guarded market fallback at the bar open.
+This nuance is also modeled in the backtester: a maker short fills when the bar
+opens below the limit and trades up through it; a maker long fills when the bar
+opens above the limit and trades down through it. Otherwise the simulator
+applies the guarded market fallback at the bar open.
 
 ---
 
@@ -119,7 +172,7 @@ simulator applies the guarded market fallback at the bar open.
 | Stale state | atomic JSON writes, `.bak` recovery, corrupt state is fatal rather than silently starting empty |
 | Daily drawdown | rolling 24h equity peak drawdown `<= -15%` triggers a 24h halt and optional flatten |
 | Loss streak | 3 consecutive full stop-outs triggers a 6h entry cooldown |
-| Concurrent exposure | maximum 2 open shorts across the universe |
+| Concurrent exposure | maximum 2 open positions across the universe (configurable; one per symbol, either side) |
 | Unknown position | startup orphan policy is explicit: `flatten` (default) or `halt` |
 | Exchange errors | rate-limit/transient read retries with backoff; create-order retries are idempotent by client order id and recover order state instead of blindly duplicating |
 
@@ -287,24 +340,30 @@ array or comma-separated string.
 | `DEMO_FALLBACK_TO_TESTNET` | `true` | allow testnet if ccxt lacks demo |
 | `SYMBOLS` | BTC/ETH/SOL USDT perps | ccxt linear swap symbols |
 | `HTF_EMA_PERIOD` | `200` | 1H EMA period |
-| `SWING_LOOKBACK` | `24` | resistance search window |
+| `SWING_LOOKBACK` | `24` | support/resistance search window |
 | `PIVOT_LEFT` / `PIVOT_RIGHT` | `3` / `3` | fractal window |
 | `SWEEP_PROXIMITY_ATR` | `0.15` | proximity threshold |
-| `UPPER_WICK_BODY_MULT` | `2.0` | suppression wick/body minimum |
-| `CLOSE_POSITION_MAX` | `0.35` | close must be in bottom 35% |
-| `CONFIRMATION_MODE` | `volume_bearish` | `volume_bearish`, `break_low`, `either` |
-| `SWEEP_VOLUME_MULT` | `1.3` | sweep volume / SMA20 |
-| `BREAK_LOW_VOLUME_MULT` | `1.0` | confirmation volume / SMA20 |
-| `STOP_ATR_BUFFER` | `0.5` | stop buffer over sweep high |
+| `UPPER_WICK_BODY_MULT` | `2.0` | short suppression wick/body minimum |
+| `CLOSE_POSITION_MAX` | `0.35` | short close must be in bottom 35% |
+| `CONFIRMATION_MODE` | `volume_bearish` | short: `volume_bearish`, `break_low`, `either` |
+| `LOWER_WICK_BODY_MULT` | `2.0` | long rejection wick/body minimum |
+| `CLOSE_POSITION_MIN` | `0.65` | long close must be in top 35% |
+| `LONG_CONFIRMATION_MODE` | `break_high` | long: `volume_bullish`, `break_high`, `either` |
+| `SWEEP_VOLUME_MULT` | `1.3` | sweep volume / SMA20 (both sides) |
+| `BREAK_LOW_VOLUME_MULT` | `1.0` | short confirmation volume / SMA20 |
+| `BREAK_HIGH_VOLUME_MULT` | `1.0` | long confirmation volume / SMA20 |
+| `STOP_ATR_BUFFER` | `0.5` | stop buffer beyond the sweep extreme |
+| `ENABLE_SHORT_STRATEGY` | `true` | enable resistance-sweep shorts |
+| `ENABLE_LONG_STRATEGY` | `true` | enable support-sweep longs |
 | `RISK_PER_TRADE` | `0.01` | 1% of available USDT |
 | `MAX_LEVERAGE` | `3` | 1–3, isolated |
-| `MAX_CONCURRENT_SHORTS` | `2` | portfolio cap |
+| `MAX_CONCURRENT_POSITIONS` | `2` | total long+short portfolio cap (`MAX_CONCURRENT_SHORTS` still accepted as a legacy alias) |
 | `TP1_R_MULTIPLE` / `TP2_R_MULTIPLE` | `1.5` / `2.8` | R targets |
 | `TP1_FRACTION` | `0.5` | fixed 50% split |
 | `BREAKEVEN_FEE_BUFFER_PCT` | `0.0015` | BE stop below entry |
 | `POST_ONLY_TIMEOUT_SECONDS` | `60` | maker wait |
 | `MAX_SLIPPAGE_PCT` | `0.001` | market fallback guard |
-| `ENTRY_LIMIT_OFFSET_PCT` | `0.0003` | below confirmation close |
+| `ENTRY_LIMIT_OFFSET_PCT` | `0.0003` | below short / above long confirmation close |
 | `DAILY_DRAWDOWN_LIMIT` | `0.15` | 15% rolling equity drawdown |
 | `DAILY_DRAWDOWN_HALT_HOURS` | `24` | halt length |
 | `DAILY_DRAWDOWN_CLOSE_POSITIONS` | `true` | flatten on breach |
@@ -321,8 +380,8 @@ array or comma-separated string.
 | `BACKTEST_MAKER_FEE` / `BACKTEST_TAKER_FEE` | `0.0002` / `0.00055` | simulation and live fee estimate |
 
 Validation rejects impossible combinations, including TP1 >= TP2, a TP split
-other than 50/50, `MAX_LEVERAGE > 3`, missing demo/live credentials, and live
-mode without explicit confirmation.
+other than 50/50, both strategies disabled, `MAX_LEVERAGE > 3`, missing
+demo/live credentials, and live mode without explicit confirmation.
 
 ---
 
@@ -396,16 +455,17 @@ are no losing trades (mathematically infinite); `summary.md` renders it as
 
 ### Simulation assumptions
 
-* Maker fills on the post-only entry only when the next bar opens below the
-  target and trades through it; otherwise the guarded market fallback is at the
-  bar open.
+* Maker fills on a post-only short only when the next bar opens below the
+  target and trades up through it; a post-only long requires an open above the
+  target and a trade down through it. Otherwise the guarded market fallback is
+  at the bar open.
 * Stop-first intrabar resolution: if a bar touches both the stop and a TP, the
   stop is assumed hit first.
 * Taker fills include `BACKTEST_SLIPPAGE_PCT` against the position; maker exits
   do not.
 * Maker/taker fees are applied per leg.
 * The 24h drawdown halt and consecutive-loss cooldown are simulated
-  portfolio-wide, including the two-position cap.
+  portfolio-wide, including the configured total position cap.
 * Funding payments, liquidation, partial TP queue position, and market impact are
   **not** modeled. A backtest is a hypothesis, not a live-performance claim.
 
@@ -621,8 +681,11 @@ The suite covers:
 * an end-to-end synthetic backtest with partial TPs and a portfolio position cap;
 * funnel aggregation, exit classification, fee/slippage attribution, event-log
   parsing, and Markdown/JSON/digest rendering;
+* short/long strategy detection, side-aware sizing/exit geometry, and a
+  long-only backtest with partial take-profits;
 * Bybit `fetchPositionMode()` `NotSupported` fallback through `positionIdx`,
   including no-open-position startup behavior;
+* long-side order placement and state reconciliation;
 * dashboard status/log/report builders and a live localhost HTTP API smoke test;
 * endpoint detection and order-normalization helpers.
 

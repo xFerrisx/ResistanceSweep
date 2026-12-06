@@ -8,6 +8,7 @@ import pytest
 from config import Settings
 from reporter import (
     ReportData,
+    _trade_narrative,
     analyze_trade,
     build_backtest_dir_report,
     build_backtest_report,
@@ -314,6 +315,59 @@ def test_backtest_dir_and_in_memory_reports(tmp_path) -> None:
     assert in_memory.trades
     assert in_memory.initial_equity == pytest.approx(1_000.0)
     assert in_memory.period_end is not None
+
+
+def test_long_trade_narrative_and_payload_are_side_aware() -> None:
+    opened = datetime(2024, 1, 1, 12, 0, tzinfo=UTC)
+    trade = Trade(
+        id="long-1",
+        symbol="ETH/USDT:USDT",
+        side="long",
+        status="closed",
+        close_reason="take_profit_2",
+        opened_at=opened,
+        closed_at=opened + timedelta(minutes=30),
+        signal_entry_reference=100.0,
+        swing_low=99.0,
+        sweep_low=98.8,
+        sweep_high=100.5,
+        atr=0.4,
+        lower_wick=1.4,
+        body=0.1,
+        wick_body_ratio=14.0,
+        close_position=0.82,
+        confirmation_mode="break_high",
+        sweep_volume_ratio=2.7,
+        confirmation_volume_ratio=1.3,
+        entry_price=100.7,
+        entry_fee=0.02,
+        qty=10.0,
+        remaining_qty=0.0,
+        initial_stop=98.6,
+        stop_price=100.9,
+        tp1_price=103.85,
+        tp2_price=106.58,
+        tp1_qty=5.0,
+        tp2_qty=5.0,
+        breakeven_price=100.9,
+        tp1_hit=True,
+    )
+    trade.add_exit(
+        ExitFill(
+            price=106.58,
+            qty=10.0,
+            fee=0.05,
+            reason="take_profit_2",
+            timestamp=opened + timedelta(minutes=20),
+            fee_kind="maker",
+        )
+    )
+    item = analyze_trade(trade, initial_equity=10_000.0)
+    item.narrative = _trade_narrative(item, 1)
+    assert item.as_dict()["side"] == "long"
+    assert "LONG" in item.narrative
+    assert "Lower-wick/body ratio" in item.narrative
+    assert "Sweep low 98.8" in item.narrative
 
 
 def test_parse_since_forms() -> None:

@@ -579,7 +579,14 @@ def _payload(
     classification: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     quality = {
-        "trades_missing_signal_context": sum(1 for item in analytics if item.trade.swing_high <= 0),
+        "trades_missing_signal_context": sum(
+            1
+            for item in analytics
+            if item.trade.side == "short"
+            and item.trade.swing_high <= 0
+            or item.trade.side == "long"
+            and item.trade.swing_low <= 0
+        ),
         "trades_with_zero_excursion": sum(
             1 for item in analytics if item.trade.mae_r == 0 and item.trade.mfe_r == 0
         ),
@@ -793,15 +800,27 @@ def _trade_narrative(item: TradeAnalytics, index: int) -> str:
     trade = item.trade
     opened = _iso(trade.opened_at) or "unknown"
     lines = [
-        f"### {index}. {opened} — {trade.symbol} — {item.classification}",
+        f"### {index}. {opened} — {trade.symbol} — {trade.side.upper()} — {item.classification}",
         "",
     ]
-    if trade.swing_high > 0:
+    has_context = trade.swing_high > 0 or trade.swing_low > 0
+    if has_context and trade.side == "short":
         lines.append(
             f"**Setup.** Sweep high {trade.sweep_high:.6g} against the confirmed "
             f"swing high {trade.swing_high:.6g}; sweep low {trade.sweep_low:.6g}, "
-            f"ATR {trade.atr:.6g}. Suppression wick/body ratio "
-            f"{trade.wick_body_ratio:.2f}x, confirmation `{trade.confirmation_mode or 'n/a'}` "
+            f"ATR {trade.atr:.6g}. Upper-wick/body ratio "
+            f"{trade.wick_body_ratio:.2f}x, close position "
+            f"{trade.close_position:.2f}, confirmation `{trade.confirmation_mode or 'n/a'}` "
+            f"(sweep volume {trade.sweep_volume_ratio:.2f}x, confirmation volume "
+            f"{trade.confirmation_volume_ratio:.2f}x)."
+        )
+    elif has_context:
+        lines.append(
+            f"**Setup.** Sweep low {trade.sweep_low:.6g} against the confirmed "
+            f"swing low {trade.swing_low:.6g}; sweep high {trade.sweep_high:.6g}, "
+            f"ATR {trade.atr:.6g}. Lower-wick/body ratio "
+            f"{trade.wick_body_ratio:.2f}x, close position "
+            f"{trade.close_position:.2f}, confirmation `{trade.confirmation_mode or 'n/a'}` "
             f"(sweep volume {trade.sweep_volume_ratio:.2f}x, confirmation volume "
             f"{trade.confirmation_volume_ratio:.2f}x)."
         )

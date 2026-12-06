@@ -42,8 +42,9 @@ from alerts import AlertManager, log_event
 from config import Settings
 from risk_manager import (
     MarketConstraints,
+    Side,
     floor_to_step,
-    normalized_stop_for_short,
+    normalized_stop_for_side,
 )
 from state_store import (
     BOT_CLIENT_ORDER_PREFIX,
@@ -697,26 +698,37 @@ class BybitExecutor:
         value = self.exchange.price_to_precision(symbol, price)
         return float(value)
 
-    def normalize_stop(self, symbol: str, stop_price: float) -> float:
+    def normalize_stop(self, symbol: str, stop_price: float, side: Side = "short") -> float:
         constraints = self.constraints[symbol]
-        rounded = normalized_stop_for_short(stop_price, constraints.price_step)
+        rounded = normalized_stop_for_side(stop_price, constraints.price_step, side)
         precise = self.price_to_precision(symbol, rounded)
-        if precise + constraints.price_step * 1e-9 < rounded:
+        if side == "short" and precise + constraints.price_step * 1e-9 < rounded:
             # Never let tick rounding make a short's stop tighter than intended.
             precise = self.price_to_precision(symbol, rounded + constraints.price_step)
+        if side == "long" and precise > rounded + constraints.price_step * 1e-9:
+            # A long stop must remain below the intended level.
+            precise = self.price_to_precision(symbol, rounded - constraints.price_step)
         return precise
 
-    async def create_post_only_short(
+    async def create_post_only_entry(
         self,
         *,
         symbol: str,
         qty: float,
         intended_price: float,
         limit_price: float,
+        side: Side = "short",
     ) -> EntryFill:
-        """Place a post-only sell, then optionally complete with a guarded market sell."""
+        """Place a post-only entry, then optionally complete with guarded market exposure.
+
+        A short sells just below the signal close and waits for price to trade
+        below that limit (making the resting sell a valid maker). A long buys
+        just above the signal close and waits for price to trade above it before
+        placing the resting buy below the market.
+        """
 
         constraints = self.constraints[symbol]
+        order_side = "sell" if side == "short" else "buy"
         qty = floor_to_step(qty, constraints.amount_step)
         if qty < constraints.min_amount:
             raise ExecutorError(f"entry quantity {qty} is below minimum {constraints.min_amount}")
@@ -730,21 +742,22 @@ class BybitExecutor:
         fill = EntryFill(client_order_id=client_id)
         order_id = ""
 
-        # A post-only SELL must rest at or above the current market.  If the
-        # desired limit is below the market, wait for the pullback that makes it
-        # a valid maker price; submitting immediately would be rejected (or
-        # would be a taker order).  This is the exchange-correct interpretation
-        # of "sell slightly below the signal close".
+        # A post-only SELL must rest at or above the market; a post-only BUY
+        # must rest at or below it. Wait for the tick that makes the planned
+        # limit a valid maker price.
         while time.monotonic() < deadline:
             current = await self.fetch_ticker_price(symbol)
-            if current >= limit:
+            if side == "short" and current >= limit:
+                await asyncio.sleep(min(1.0, max(0.2, self.settings.order_poll_interval_seconds)))
+                continue
+            if side == "long" and current <= limit:
                 await asyncio.sleep(min(1.0, max(0.2, self.settings.order_poll_interval_seconds)))
                 continue
             try:
                 order = await self._create_order_safe(
                     symbol=symbol,
                     order_type="limit",
-                    side="sell",
+                    side=order_side,
                     amount=qty,
                     price=limit,
                     params={
@@ -814,7 +827,7 @@ class BybitExecutor:
         market_order = await self._create_order_safe(
             symbol=symbol,
             order_type="market",
-            side="sell",
+            side=order_side,
             amount=self.amount_to_precision(symbol, remaining),
             price=None,
             params={"reduceOnly": False, "clientOrderId": market_client_id},
@@ -838,6 +851,38 @@ class BybitExecutor:
             client_order_id=client_id,
             partial=False,
             limit_timed_out=fill.limit_timed_out,
+        )
+
+    async def create_post_only_short(
+        self,
+        *,
+        symbol: str,
+        qty: float,
+        intended_price: float,
+        limit_price: float,
+    ) -> EntryFill:
+        return await self.create_post_only_entry(
+            symbol=symbol,
+            qty=qty,
+            intended_price=intended_price,
+            limit_price=limit_price,
+            side="short",
+        )
+
+    async def create_post_only_long(
+        self,
+        *,
+        symbol: str,
+        qty: float,
+        intended_price: float,
+        limit_price: float,
+    ) -> EntryFill:
+        return await self.create_post_only_entry(
+            symbol=symbol,
+            qty=qty,
+            intended_price=intended_price,
+            limit_price=limit_price,
+            side="long",
         )
 
     async def _await_entry_fill(
@@ -924,14 +969,15 @@ class BybitExecutor:
         qty: float,
         stop_price: float,
         client_id: str | None = None,
+        side: Side = "short",
     ) -> dict[str, Any]:
         constraints = self.constraints[symbol]
         qty = self.amount_to_precision(symbol, floor_to_step(qty, constraints.amount_step))
-        stop = self.normalize_stop(symbol, stop_price)
+        stop = self.normalize_stop(symbol, stop_price, side)
         return await self._create_order_safe(
             symbol=symbol,
             order_type="market",
-            side="buy",
+            side="buy" if side == "short" else "sell",
             amount=qty,
             price=None,
             params={
@@ -949,6 +995,7 @@ class BybitExecutor:
         qty: float,
         price: float,
         client_id: str | None = None,
+        side: Side = "short",
     ) -> dict[str, Any]:
         constraints = self.constraints[symbol]
         qty = self.amount_to_precision(symbol, floor_to_step(qty, constraints.amount_step))
@@ -956,7 +1003,7 @@ class BybitExecutor:
         return await self._create_order_safe(
             symbol=symbol,
             order_type="limit",
-            side="buy",
+            side="buy" if side == "short" else "sell",
             amount=qty,
             price=target,
             params={
@@ -990,7 +1037,7 @@ class BybitExecutor:
             return False
 
     async def cancel_pending_entry_orders(self, symbols: list[str] | None = None) -> list[str]:
-        """Cancel bot-owned, non-reduce-only sell orders (entries).
+        """Cancel bot-owned, non-reduce-only entry orders on either side.
 
         Protective stops and take-profits are deliberately left intact when the
         kill-switch only halts new entries.
@@ -1004,7 +1051,7 @@ class BybitExecutor:
                     continue
                 if not (order.client_order_id or "").startswith(BOT_CLIENT_ORDER_PREFIX):
                     continue
-                if order.reduce_only or order.side.lower() != "sell":
+                if order.reduce_only:
                     continue
                 if await self.cancel_order_safe(order.id, symbol):
                     cancelled.append(order.id)

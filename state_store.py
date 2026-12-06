@@ -72,7 +72,7 @@ class EquityPoint(BaseRecord):
 class Trade(BaseRecord):
     id: str
     symbol: str
-    side: Literal["short"] = "short"
+    side: Literal["short", "long"] = "short"
     mode: str = "demo"
     status: Literal["pending_entry", "open", "closed", "aborted"] = "open"
 
@@ -84,12 +84,15 @@ class Trade(BaseRecord):
     # Signal context kept for the human-readable trade narrative.
     signal_entry_reference: float = 0.0
     swing_high: float = 0.0
+    swing_low: float = 0.0
     sweep_high: float = 0.0
     sweep_low: float = 0.0
     atr: float = 0.0
     upper_wick: float = 0.0
+    lower_wick: float = 0.0
     body: float = 0.0
     wick_body_ratio: float = 0.0
+    close_position: float = 0.0
     confirmation_mode: str = ""
     sweep_volume_ratio: float = 0.0
     confirmation_volume_ratio: float = 0.0
@@ -148,7 +151,8 @@ class Trade(BaseRecord):
 
     @property
     def gross_pnl(self) -> float:
-        return sum((self.entry_price - fill.price) * fill.qty for fill in self.exits)
+        direction = 1.0 if self.side == "short" else -1.0
+        return sum((self.entry_price - fill.price) * fill.qty * direction for fill in self.exits)
 
     @property
     def total_fees(self) -> float:
@@ -162,19 +166,39 @@ class Trade(BaseRecord):
             self.r_multiple = self.realized_pnl / (self.qty * self.stop_distance)
 
     def observe_price(self, price: float) -> None:
-        """Update MAE/MFE from a mark or traded price (short-only convention)."""
+        """Update MAE/MFE using the trade's direction."""
 
         if price <= 0 or self.entry_price <= 0 or self.stop_distance <= 0:
             return
-        if price > self.entry_price:
-            self.mae_price = max(self.mae_price, price)
-            self.mae_r = max(self.mae_r, (price - self.entry_price) / self.stop_distance)
-        elif price < self.entry_price:
+        if self.side == "short":
+            adverse = price > self.entry_price
+            excursion = (price - self.entry_price) / self.stop_distance
+            favorable = (self.entry_price - price) / self.stop_distance
+        else:
+            adverse = price < self.entry_price
+            excursion = (self.entry_price - price) / self.stop_distance
+            favorable = (price - self.entry_price) / self.stop_distance
+
+        if adverse:
+            if self.mae_price <= 0:
+                self.mae_price = price
+            else:
+                self.mae_price = (
+                    max(self.mae_price, price)
+                    if self.side == "short"
+                    else min(self.mae_price, price)
+                )
+            self.mae_r = max(self.mae_r, excursion)
+        elif favorable > 0:
             if self.mfe_price <= 0:
                 self.mfe_price = price
             else:
-                self.mfe_price = min(self.mfe_price, price)
-            self.mfe_r = max(self.mfe_r, (self.entry_price - price) / self.stop_distance)
+                self.mfe_price = (
+                    min(self.mfe_price, price)
+                    if self.side == "short"
+                    else max(self.mfe_price, price)
+                )
+            self.mfe_r = max(self.mfe_r, favorable)
 
 
 class BotState(BaseRecord):
@@ -464,10 +488,12 @@ class StateStore:
 
             referenced_order_ids: set[str] = set()
             tracked_symbols: set[str] = set()
+            tracked_sides: set[tuple[str, str]] = set()
 
             for trade_id, trade in list(state.open_trades.items()):
                 tracked_symbols.add(trade.symbol)
-                pos = _select_position(positions_by_symbol.get(trade.symbol, []))
+                tracked_sides.add((trade.symbol, trade.side))
+                pos = _select_position(positions_by_symbol.get(trade.symbol, []), trade.side)
                 if pos is None:
                     if trade.status == "pending_entry":
                         report.stale_pending_entries.append(trade_id)
@@ -505,10 +531,11 @@ class StateStore:
 
                 symbol_orders = orders_by_symbol.get(trade.symbol, [])
                 expected_stop = trade.breakeven_price if trade.tp1_hit else trade.stop_price
+                protective_side = "buy" if trade.side == "short" else "sell"
                 stop_candidates = [
                     order
                     for order in symbol_orders
-                    if order.side.lower() == "buy" and order.reduce_only and order.is_stop
+                    if order.side.lower() == protective_side and order.reduce_only and order.is_stop
                 ]
                 kept_stop = _choose_order(
                     stop_candidates,
@@ -532,17 +559,17 @@ class StateStore:
                         if duplicate.id != kept_stop.id:
                             report.duplicate_stop_orders.append(duplicate.id)
 
-                limit_buys = [
+                limit_exits = [
                     order
                     for order in symbol_orders
-                    if order.side.lower() == "buy"
+                    if order.side.lower() == protective_side
                     and order.reduce_only
                     and not order.is_stop
                     and order.type.lower() in ("limit", "take_profit", "takeprofit")
                 ]
                 if not trade.tp1_hit:
                     tp1 = _choose_order(
-                        limit_buys,
+                        limit_exits,
                         preferred_id=trade.tp1_order_id,
                         expected_price=trade.tp1_price,
                     )
@@ -552,7 +579,7 @@ class StateStore:
                         trade.tp1_order_id = tp1.id
                         referenced_order_ids.add(tp1.id)
                 tp2 = _choose_order(
-                    limit_buys,
+                    limit_exits,
                     preferred_id=trade.tp2_order_id,
                     expected_price=trade.tp2_price,
                     exclude_ids={trade.tp1_order_id} if trade.tp1_order_id else set(),
@@ -564,8 +591,13 @@ class StateStore:
                     referenced_order_ids.add(tp2.id)
 
             for symbol, symbol_positions in positions_by_symbol.items():
-                if symbol not in tracked_symbols:
-                    report.orphan_positions.extend(symbol_positions)
+                for position in symbol_positions:
+                    side = position.side.lower()
+                    if (symbol, side) in tracked_sides:
+                        continue
+                    if not side and symbol in tracked_symbols:
+                        continue
+                    report.orphan_positions.append(position)
 
             for order in orders:
                 if not order.is_open or not order.client_order_id:
@@ -646,13 +678,17 @@ def _read_state(path: Path) -> BotState:
     return BotState.model_validate(raw)
 
 
-def _select_position(positions: list[PositionSnapshot]) -> PositionSnapshot | None:
+def _select_position(
+    positions: list[PositionSnapshot], side: str = "short"
+) -> PositionSnapshot | None:
     if not positions:
         return None
-    # One-way mode should produce one position.  Hedged mode would produce two;
-    # the short leg is the only one this bot manages.
-    shorts = [position for position in positions if position.side.lower() == "short"]
-    return shorts[0] if shorts else positions[0]
+    matching = [position for position in positions if position.side.lower() == side.lower()]
+    if matching:
+        return matching[0]
+    # Some older snapshots did not carry a side; only then fall back to the
+    # first position. A known opposite-side position is not a match.
+    return positions[0] if not positions[0].side else None
 
 
 def _choose_order(

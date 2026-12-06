@@ -14,7 +14,7 @@ from strategy import (
     prepare_entry_frame,
     swing_context,
 )
-from tests.synthetic import make_frames
+from tests.synthetic import make_frames, make_long_frames
 
 
 def test_detects_expected_signal_and_is_causal() -> None:
@@ -111,6 +111,49 @@ def test_confirmation_must_be_bearish() -> None:
     frame.iloc[415, frame.columns.get_loc("close")] = 99.3
     signals = detect_signals(frame, htf, StrategyParams(), symbol="X")
     assert signals == []
+
+
+def test_detects_mirror_image_long_signal() -> None:
+    frame, htf = make_long_frames()
+    params = StrategyParams()
+    signals = detect_signals(frame, htf, params, symbol="BTC/USDT:USDT", sides=("long",))
+
+    assert len(signals) == 1
+    signal = signals[0]
+    assert signal.side == "long"
+    assert signal.signal_time == pd.Timestamp("2024-01-05 08:00", tz="UTC")
+    assert signal.swing_low == pytest.approx(99.0)
+    assert signal.sweep_low == pytest.approx(98.8)
+    assert signal.entry_reference == pytest.approx(100.7)
+    assert signal.stop_price < signal.entry_reference
+    assert signal.tp2_price > signal.tp1_price > signal.entry_reference
+    assert signal.lower_wick == pytest.approx(1.4)
+    assert signal.lower_wick_body_ratio > params.lower_wick_body_mult
+    assert signal.close_position >= params.close_position_min
+    assert signal.stop_distance == pytest.approx(signal.entry_reference - signal.stop_price)
+
+    both = detect_signals(frame, htf, params, symbol="X", sides=("short", "long"))
+    assert len(both) == 1
+    assert both[0].side == "long"
+    assert detect_signals(frame, htf, params, symbol="X", sides=("short",)) == []
+
+
+def test_long_requires_bullish_htf_and_confirmation_break() -> None:
+    frame, htf = make_long_frames()
+    params = StrategyParams()
+
+    falling = htf.copy()
+    falling_close = 140.0 - np.arange(len(falling)) * 0.04
+    falling["close"] = falling_close
+    falling["open"] = falling_close - 0.2
+    falling["high"] = falling_close + 0.5
+    falling["low"] = falling_close - 0.5
+    assert detect_signals(frame, falling, params, sides=("long",)) == []
+
+    no_break = frame.copy()
+    no_break.iloc[415, no_break.columns.get_loc("high")] = 100.4
+    no_break.iloc[415, no_break.columns.get_loc("close")] = 100.3
+    assert detect_signals(no_break, htf, params, sides=("long",)) == []
 
 
 def test_normalize_rejects_invalid_ohlc() -> None:
