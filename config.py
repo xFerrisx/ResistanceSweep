@@ -98,6 +98,7 @@ class Settings(BaseSettings):
     confirmation_mode: ConfirmationMode = "volume_bearish"
     lower_wick_body_mult: float = Field(default=2.0, ge=1.0, le=20.0)
     close_position_min: float = Field(default=0.65, ge=0.0, lt=1.0)
+    close_position_tolerance: float = Field(default=0.002, ge=0.0, lt=0.1)
     long_confirmation_mode: LongConfirmationMode = "break_high"
     sweep_volume_mult: float = Field(default=1.3, ge=1.0, le=10.0)
     break_low_volume_mult: float = Field(default=1.0, ge=1.0, le=10.0)
@@ -300,6 +301,7 @@ class Settings(BaseSettings):
             "confirmation_mode": self.confirmation_mode,
             "lower_wick_body_mult": self.lower_wick_body_mult,
             "close_position_min": self.close_position_min,
+            "close_position_tolerance": self.close_position_tolerance,
             "long_confirmation_mode": self.long_confirmation_mode,
             "sweep_volume_mult": self.sweep_volume_mult,
             "break_low_volume_mult": self.break_low_volume_mult,

@@ -436,6 +436,7 @@ class TradingBot:
             )
             if enabled
         )
+        diagnostics: list[dict[str, object]] = []
         signal = latest_confirmed_signal(
             df15,
             df1h,
@@ -443,14 +444,18 @@ class TradingBot:
             symbol=symbol,
             telemetry=self.state.funnel,
             sides=sides,
+            diagnostics_sink=diagnostics,
         )
+        detail = diagnostics[-1] if diagnostics else {}
         log_event(
             self.alerts.logger,
             "signal_evaluated",
             "15m confirmation candle evaluated",
             symbol=symbol,
-            outcome=self.state.funnel.last_outcome,
-            side=signal.side if signal else None,
+            outcome=detail.get("outcome") or self.state.funnel.last_outcome,
+            side=(signal.side if signal else detail.get("side")),
+            reason=detail.get("reason"),
+            details=detail,
             candle_open=latest_open.isoformat(),
             signal_time=signal.signal_time.isoformat() if signal else None,
         )

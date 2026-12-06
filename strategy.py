@@ -71,6 +71,7 @@ class StrategyParams:
     confirmation_mode: ConfirmationMode = "volume_bearish"
     lower_wick_body_mult: float = 2.0
     close_position_min: float = 0.65
+    close_position_tolerance: float = 0.002
     long_confirmation_mode: LongConfirmationMode = "break_high"
     sweep_volume_mult: float = 1.3
     break_low_volume_mult: float = 1.0
@@ -96,6 +97,8 @@ class StrategyParams:
             raise ValueError("close_position_max must be in (0, 1]")
         if not 0.0 <= self.close_position_min < 1.0:
             raise ValueError("close_position_min must be in [0, 1)")
+        if not 0.0 <= self.close_position_tolerance < 0.1:
+            raise ValueError("close_position_tolerance must be in [0, 0.1)")
         if self.upper_wick_body_mult < 0 or self.lower_wick_body_mult < 0:
             raise ValueError("wick/body multipliers must be non-negative")
         if self.sweep_proximity_atr < 0:
@@ -340,6 +343,8 @@ def align_htf_trend(
     entry_frame = entry_frame.copy()
     entry_frame["htf_bearish"] = bearish
     entry_frame["htf_bullish"] = bullish
+    entry_frame["htf_close"] = merged["htf_close"].to_numpy()
+    entry_frame["htf_ema"] = merged["htf_ema"].to_numpy()
     return entry_frame
 
 
@@ -481,6 +486,14 @@ def latest_swing_low(df: pd.DataFrame, params: StrategyParams) -> float | None:
 # ---------------------------------------------------------------------------
 
 
+def _optional_float(value: object) -> float | None:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if np.isfinite(result) else None
+
+
 def _as_utc_timestamp(value: pd.Timestamp | str) -> pd.Timestamp:
     timestamp = pd.Timestamp(value)
     if timestamp.tzinfo is None:
@@ -502,7 +515,7 @@ def _suppression_geometry(
     upper_wick = high - max(open_, close)
     close_position = (close - low) / candle_range
     wick_ok = upper_wick >= params.upper_wick_body_mult * body
-    close_ok = close_position <= params.close_position_max
+    close_ok = close_position <= params.close_position_max + params.close_position_tolerance
     return bool(wick_ok and close_ok), upper_wick, body, close_position
 
 
@@ -520,7 +533,7 @@ def _rejection_geometry_long(
     lower_wick = min(open_, close) - low
     close_position = (close - low) / candle_range
     wick_ok = lower_wick >= params.lower_wick_body_mult * body
-    close_ok = close_position >= params.close_position_min
+    close_ok = close_position >= params.close_position_min - params.close_position_tolerance
     return bool(wick_ok and close_ok), lower_wick, body, close_position
 
 
@@ -607,26 +620,51 @@ def _evaluate_side_at(
     symbol: str,
     swing_high_price: np.ndarray,
     swing_low_price: np.ndarray,
-) -> tuple[Signal | None, str]:
+) -> tuple[Signal | None, str, dict[str, object]]:
     sweep_idx = confirmation_idx - 1
     sweep = entry.iloc[sweep_idx]
     confirmation = entry.iloc[confirmation_idx]
     candle_atr = float(sweep["atr"])
-    if not np.isfinite(candle_atr) or candle_atr <= 0:
-        return None, "invalid_atr"
-    proximity = params.sweep_proximity_atr * candle_atr
     entry_reference = float(confirmation["close"])
     signal_time = entry.index[confirmation_idx] + params.entry_delta
+    detail: dict[str, object] = {
+        "side": side,
+        "symbol": symbol,
+        "confirmation_bar_time": str(entry.index[confirmation_idx]),
+        "sweep_bar_time": str(entry.index[sweep_idx]),
+        "sweep_open": float(sweep["open"]),
+        "sweep_high": float(sweep["high"]),
+        "sweep_low": float(sweep["low"]),
+        "sweep_close": float(sweep["close"]),
+        "sweep_volume": float(sweep["volume"]),
+        "atr": candle_atr,
+        "htf_close": _optional_float(confirmation.get("htf_close")),
+        "htf_ema": _optional_float(confirmation.get("htf_ema")),
+        "entry_reference": entry_reference,
+    }
+    if not np.isfinite(candle_atr) or candle_atr <= 0:
+        detail["reason"] = f"ATR {candle_atr:.8g} is not positive"
+        return None, "invalid_atr", detail
+    proximity = params.sweep_proximity_atr * candle_atr
+    detail["sweep_proximity"] = proximity
 
     if side == "short":
         swing_high = swing_high_price[sweep_idx]
+        detail["swing_high"] = _optional_float(swing_high)
         if not np.isfinite(swing_high):
-            return None, "no_swing"
+            detail["reason"] = f"no confirmed swing high within {params.swing_lookback} bars"
+            return None, "no_swing", detail
         swept_or_tested = bool(
             sweep["high"] > swing_high or sweep["high"] >= swing_high - proximity
         )
+        detail["swept_or_tested"] = swept_or_tested
         if not swept_or_tested or sweep["close"] >= swing_high:
-            return None, "rejected_sweep"
+            detail["reason"] = (
+                f"sweep high {sweep['high']:.8g} did not clear swing high "
+                f"{swing_high:.8g} (proximity {proximity:.8g}); close "
+                f"{sweep['close']:.8g} must be below the swing"
+            )
+            return None, "rejected_sweep", detail
         geometry_ok, upper_wick, body, close_position = _suppression_geometry(
             float(sweep["open"]),
             float(sweep["high"]),
@@ -634,20 +672,89 @@ def _evaluate_side_at(
             float(sweep["close"]),
             params,
         )
+        wick_ratio = upper_wick / max(body, 1e-12)
+        close_limit = params.close_position_max + params.close_position_tolerance
+        detail.update(
+            {
+                "upper_wick": float(upper_wick),
+                "body": float(body),
+                "wick_body_ratio": float(wick_ratio),
+                "wick_body_ratio_required": params.upper_wick_body_mult,
+                "close_position": float(close_position),
+                "close_position_max": params.close_position_max,
+                "close_position_limit": close_limit,
+                "geometry_ok": geometry_ok,
+            }
+        )
         if not geometry_ok:
-            return None, "failed_suppression"
+            failures = []
+            if wick_ratio < params.upper_wick_body_mult:
+                failures.append(
+                    f"upper_wick_body_ratio {wick_ratio:.4f} < {params.upper_wick_body_mult:.4f}"
+                )
+            if close_position > close_limit:
+                failures.append(
+                    f"close_position {close_position:.4f} > {close_limit:.4f} "
+                    f"(max {params.close_position_max:.4f})"
+                )
+            detail["reason"] = "; ".join(failures)
+            return None, "failed_suppression", detail
         confirmation_ok, sweep_ratio, confirmation_ratio = _confirmation_ok(
             sweep, confirmation, params
         )
+        detail.update(
+            {
+                "sweep_volume_ratio": float(sweep_ratio),
+                "confirmation_volume_ratio": float(confirmation_ratio),
+                "confirmation_bearish": bool(confirmation["close"] < confirmation["open"]),
+                "confirmation_low": float(confirmation["low"]),
+                "confirmation_mode": params.confirmation_mode,
+                "sweep_volume_mult": params.sweep_volume_mult,
+                "break_low_volume_mult": params.break_low_volume_mult,
+            }
+        )
         if not confirmation_ok:
-            return None, "failed_confirmation"
+            failures = []
+            if params.confirmation_mode in ("volume_bearish", "either") and not (
+                np.isfinite(sweep_ratio) and sweep_ratio >= params.sweep_volume_mult
+            ):
+                failures.append(
+                    f"sweep_volume_ratio {sweep_ratio:.4f} < {params.sweep_volume_mult:.4f}"
+                )
+            if not bool(confirmation["close"] < confirmation["open"]):
+                failures.append(
+                    f"confirmation close {confirmation['close']:.8g} is not "
+                    f"below its open {confirmation['open']:.8g}"
+                )
+            if params.confirmation_mode in ("break_low", "either") and not (
+                np.isfinite(confirmation_ratio)
+                and confirmation_ratio >= params.break_low_volume_mult
+                and confirmation["low"] < sweep["low"]
+            ):
+                failures.append(
+                    f"confirmation_volume_ratio {confirmation_ratio:.4f} or "
+                    f"low {confirmation['low']:.8g} failed the break-low guard "
+                    f"(needs >= {params.break_low_volume_mult:.4f} and "
+                    f"< {sweep['low']:.8g})"
+                )
+            detail["reason"] = "; ".join(failures)
+            return None, "failed_confirmation", detail
         sweep_extreme = float(max(sweep["high"], swing_high))
         stop_price = sweep_extreme + params.stop_atr_buffer * candle_atr
         stop_distance = stop_price - entry_reference
+        detail.update(
+            {
+                "sweep_extreme": sweep_extreme,
+                "stop_price": float(stop_price),
+                "stop_distance": float(stop_distance),
+            }
+        )
         if stop_distance <= 0:
-            return None, "invalid_stop"
+            detail["reason"] = f"stop {stop_price:.8g} is not above entry {entry_reference:.8g}"
+            return None, "invalid_stop", detail
         tp1_price = entry_reference - params.tp1_r_multiple * stop_distance
         tp2_price = entry_reference - params.tp2_r_multiple * stop_distance
+        detail["reason"] = "all short guardrails passed"
         return (
             Signal(
                 symbol=symbol,
@@ -669,18 +776,27 @@ def _evaluate_side_at(
                 confirmation_volume_ratio=float(confirmation_ratio),
                 upper_wick=float(upper_wick),
                 body=float(body),
-                upper_wick_body_ratio=float(upper_wick / max(body, 1e-12)),
+                upper_wick_body_ratio=float(wick_ratio),
                 close_position=float(close_position),
             ),
             "signal",
+            detail,
         )
 
     swing_low = swing_low_price[sweep_idx]
+    detail["swing_low"] = _optional_float(swing_low)
     if not np.isfinite(swing_low):
-        return None, "no_swing"
+        detail["reason"] = f"no confirmed swing low within {params.swing_lookback} bars"
+        return None, "no_swing", detail
     swept_or_tested = bool(sweep["low"] < swing_low or sweep["low"] <= swing_low + proximity)
+    detail["swept_or_tested"] = swept_or_tested
     if not swept_or_tested or sweep["close"] <= swing_low:
-        return None, "rejected_sweep"
+        detail["reason"] = (
+            f"sweep low {sweep['low']:.8g} did not clear swing low "
+            f"{swing_low:.8g} (proximity {proximity:.8g}); close "
+            f"{sweep['close']:.8g} must be above the swing"
+        )
+        return None, "rejected_sweep", detail
     geometry_ok, lower_wick, body, close_position = _rejection_geometry_long(
         float(sweep["open"]),
         float(sweep["high"]),
@@ -688,20 +804,87 @@ def _evaluate_side_at(
         float(sweep["close"]),
         params,
     )
+    wick_ratio = lower_wick / max(body, 1e-12)
+    close_limit = params.close_position_min - params.close_position_tolerance
+    detail.update(
+        {
+            "lower_wick": float(lower_wick),
+            "body": float(body),
+            "wick_body_ratio": float(wick_ratio),
+            "wick_body_ratio_required": params.lower_wick_body_mult,
+            "close_position": float(close_position),
+            "close_position_min": params.close_position_min,
+            "close_position_limit": close_limit,
+            "geometry_ok": geometry_ok,
+        }
+    )
     if not geometry_ok:
-        return None, "failed_suppression"
+        failures = []
+        if wick_ratio < params.lower_wick_body_mult:
+            failures.append(
+                f"lower_wick_body_ratio {wick_ratio:.4f} < {params.lower_wick_body_mult:.4f}"
+            )
+        if close_position < close_limit:
+            failures.append(
+                f"close_position {close_position:.4f} < {close_limit:.4f} "
+                f"(min {params.close_position_min:.4f})"
+            )
+        detail["reason"] = "; ".join(failures)
+        return None, "failed_suppression", detail
     confirmation_ok, sweep_ratio, confirmation_ratio = _confirmation_ok_long(
         sweep, confirmation, params
     )
+    detail.update(
+        {
+            "sweep_volume_ratio": float(sweep_ratio),
+            "confirmation_volume_ratio": float(confirmation_ratio),
+            "confirmation_bullish": bool(confirmation["close"] > confirmation["open"]),
+            "confirmation_high": float(confirmation["high"]),
+            "confirmation_mode": params.long_confirmation_mode,
+            "sweep_volume_mult": params.sweep_volume_mult,
+            "break_high_volume_mult": params.break_high_volume_mult,
+        }
+    )
     if not confirmation_ok:
-        return None, "failed_confirmation"
+        failures = []
+        if not (np.isfinite(sweep_ratio) and sweep_ratio >= params.sweep_volume_mult):
+            failures.append(
+                f"sweep_volume_ratio {sweep_ratio:.4f} < {params.sweep_volume_mult:.4f}"
+            )
+        if not bool(confirmation["close"] > confirmation["open"]):
+            failures.append(
+                f"confirmation close {confirmation['close']:.8g} is not "
+                f"above its open {confirmation['open']:.8g}"
+            )
+        if params.long_confirmation_mode in ("break_high", "either") and not (
+            np.isfinite(confirmation_ratio)
+            and confirmation_ratio >= params.break_high_volume_mult
+            and confirmation["high"] > sweep["high"]
+        ):
+            failures.append(
+                f"confirmation_volume_ratio {confirmation_ratio:.4f} or "
+                f"high {confirmation['high']:.8g} failed the break-high guard "
+                f"(needs >= {params.break_high_volume_mult:.4f} and "
+                f"> {sweep['high']:.8g})"
+            )
+        detail["reason"] = "; ".join(failures)
+        return None, "failed_confirmation", detail
     sweep_extreme = float(min(sweep["low"], swing_low))
     stop_price = sweep_extreme - params.stop_atr_buffer * candle_atr
     stop_distance = entry_reference - stop_price
+    detail.update(
+        {
+            "sweep_extreme": sweep_extreme,
+            "stop_price": float(stop_price),
+            "stop_distance": float(stop_distance),
+        }
+    )
     if stop_distance <= 0:
-        return None, "invalid_stop"
+        detail["reason"] = f"stop {stop_price:.8g} is not below entry {entry_reference:.8g}"
+        return None, "invalid_stop", detail
     tp1_price = entry_reference + params.tp1_r_multiple * stop_distance
     tp2_price = entry_reference + params.tp2_r_multiple * stop_distance
+    detail["reason"] = "all long guardrails passed"
     return (
         Signal(
             symbol=symbol,
@@ -723,11 +906,12 @@ def _evaluate_side_at(
             confirmation_volume_ratio=float(confirmation_ratio),
             body=float(body),
             lower_wick=float(lower_wick),
-            lower_wick_body_ratio=float(lower_wick / max(body, 1e-12)),
+            lower_wick_body_ratio=float(wick_ratio),
             swing_low=float(swing_low),
             close_position=float(close_position),
         ),
         "signal",
+        detail,
     )
 
 
@@ -741,6 +925,7 @@ def detect_signals(
     latest_only: bool = False,
     telemetry_from: pd.Timestamp | None = None,
     sides: Sequence[Side] = ("short",),
+    diagnostics_sink: list[dict[str, object]] | None = None,
 ) -> list[Signal]:
     """Detect confirmed short and/or long signals on closed candles.
 
@@ -785,6 +970,17 @@ def detect_signals(
     if first_index < max(2, minimum_index) or first_index > last_index:
         if telemetry is not None:
             telemetry.record_outcome("insufficient_data", symbol=symbol)
+        if diagnostics_sink is not None:
+            diagnostics_sink.append(
+                {
+                    "symbol": symbol,
+                    "outcome": "insufficient_data",
+                    "reason": (
+                        f"only {len(entry)} closed candles; {minimum_index} required "
+                        "for ATR/volume/pivot warm-up"
+                    ),
+                }
+            )
         return signals
 
     def record(outcome: str) -> None:
@@ -805,9 +1001,27 @@ def detect_signals(
             eligible.append("long")
         if not eligible:
             record("rejected_htf")
+            if diagnostics_sink is not None:
+                htf_close = _optional_float(confirmation.get("htf_close"))
+                htf_ema = _optional_float(confirmation.get("htf_ema"))
+                diagnostics_sink.append(
+                    {
+                        "symbol": symbol,
+                        "outcome": "rejected_htf",
+                        "reason": (
+                            f"1H close {htf_close} is not on the requested side of "
+                            f"EMA{params.htf_ema_period} {htf_ema}; "
+                            f"sides={list(requested)}"
+                        ),
+                        "side": None,
+                        "confirmation_bar_time": str(entry.index[confirmation_idx]),
+                        "htf_close": htf_close,
+                        "htf_ema": htf_ema,
+                    }
+                )
             continue
         for side in eligible:
-            signal, outcome = _evaluate_side_at(
+            signal, outcome, detail = _evaluate_side_at(
                 entry,
                 confirmation_idx,
                 side,
@@ -817,6 +1031,8 @@ def detect_signals(
                 swing_low_price,
             )
             record(outcome)
+            if diagnostics_sink is not None:
+                diagnostics_sink.append({**detail, "outcome": outcome})
             if signal is not None:
                 signals.append(signal)
     return signals
@@ -830,12 +1046,21 @@ def latest_confirmed_signal(
     symbol: str = "",
     telemetry: FunnelCounters | None = None,
     sides: Sequence[Side] = ("short",),
+    diagnostics_sink: list[dict[str, object]] | None = None,
 ) -> Signal | None:
     """Return the newest confirmed signal across the requested sides."""
 
     if len(df_15m) < 3:
         if telemetry is not None:
             telemetry.record_outcome("insufficient_data", symbol=symbol)
+        if diagnostics_sink is not None:
+            diagnostics_sink.append(
+                {
+                    "symbol": symbol,
+                    "outcome": "insufficient_data",
+                    "reason": f"only {len(df_15m)} closed candles",
+                }
+            )
         return None
     signals = detect_signals(
         df_15m,
@@ -845,6 +1070,7 @@ def latest_confirmed_signal(
         telemetry=telemetry,
         latest_only=True,
         sides=sides,
+        diagnostics_sink=diagnostics_sink,
     )
     if not signals:
         return None

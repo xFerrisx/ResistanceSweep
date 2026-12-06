@@ -8,9 +8,10 @@ Or enable it beside the bot::
 
     DASHBOARD_ENABLED=true python main.py
 
-The server is read-only. It serves ``dashboard/index.html`` and reads the same
-state, JSONL event log, and reports directory as the bot; it never talks to the
-exchange or mutates trading state.
+Trading views are read-only. The server serves ``dashboard/index.html`` and reads
+the same state, JSONL event log, and reports directory as the bot; it never talks
+to the exchange or mutates trading state. The only write is the local log-view
+watermark used by the Clear Logs button, which never deletes the audit log.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import argparse
 import json
 import mimetypes
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,14 +35,49 @@ DASHBOARD_DIR = PROJECT_ROOT / "dashboard"
 INDEX_FILE = DASHBOARD_DIR / "index.html"
 
 
-@dataclass(frozen=True)
+@dataclass
 class DashboardService:
-    """Read-only view over the bot's local runtime files."""
+    """Read-only view over the bot's local runtime files.
+
+    ``clear_logs`` is deliberately a *view* watermark: it hides prior events
+    from the dashboard while leaving the JSONL audit log on disk intact.
+    """
 
     settings: Settings
     state_path: Path
     log_path: Path
     report_dir: Path
+    _cleared_before: datetime | None = field(default=None, init=False)
+    _clear_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        marker = self.clear_marker_path()
+        if not marker.exists():
+            return
+        try:
+            self._cleared_before = _parse_timestamp(marker.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            self._cleared_before = None
+
+    def clear_marker_path(self) -> Path:
+        return self.log_path.parent / ".dashboard_clear"
+
+    def clear_logs(self) -> dict[str, Any]:
+        """Hide events up to now from the dashboard without deleting audit data."""
+
+        now = datetime.now(UTC)
+        marker = self.clear_marker_path()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        temporary = marker.with_name(marker.name + ".tmp")
+        temporary.write_text(now.isoformat(), encoding="utf-8")
+        temporary.replace(marker)
+        with self._clear_lock:
+            self._cleared_before = now
+        return {
+            "cleared_at": now.isoformat(),
+            "audit_log_retained": True,
+            "log_file": str(self._active_log_path() or self.log_path),
+        }
 
     # --------------------------------------------------------------- status
     def status(self) -> dict[str, Any]:
@@ -146,6 +182,7 @@ class DashboardService:
             "heartbeat": _iso(heartbeat),
             "heartbeat_age_seconds": round(age_seconds, 1) if age_seconds is not None else None,
             "last_log_at": _iso(last_log_at),
+            "logs_cleared_at": _iso(self._cleared_before),
             "state_error": state_error,
             "symbols": watchlist,
             "configured_symbols": symbols,
@@ -185,6 +222,7 @@ class DashboardService:
         return {
             "generated_at": datetime.now(UTC).isoformat(),
             "log_file": str(path) if path else None,
+            "logs_cleared_at": _iso(self._cleared_before),
             "count": len(events),
             "events": events,
         }
@@ -292,14 +330,19 @@ class DashboardService:
         if path is None:
             return []
         events: list[dict[str, Any]] = []
-        for line in _tail_lines(path, max(limit * 2, limit + 10))[-limit:]:
+        for line in _tail_lines(path, max(limit * 4, limit + 20)):
             try:
                 value = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(value, dict):
-                events.append(value)
-        return events
+            if not isinstance(value, dict):
+                continue
+            if self._cleared_before is not None:
+                timestamp = _event_time(value)
+                if timestamp is not None and timestamp <= self._cleared_before:
+                    continue
+            events.append(value)
+        return events[-limit:]
 
     def _risk_payload(self) -> dict[str, Any]:
         return {
@@ -401,6 +444,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
 
     def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if unquote(parsed.path) == "/api/logs/clear":
+            try:
+                self._send_json(self.service.clear_logs())
+            except OSError as exc:
+                self._send_json(
+                    {"error": "clear_logs_failed", "detail": str(exc)},
+                    status=500,
+                )
+            return
         self._send_json({"error": "read_only"}, status=405)
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -720,6 +773,11 @@ def _tail_lines(path: Path, limit: int) -> list[str]:
     data = b"".join(reversed(chunks))
     lines = data.decode("utf-8", errors="replace").splitlines()
     return lines[-limit:]
+
+
+def _parse_timestamp(raw: str) -> datetime:
+    value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    return _aware(value)
 
 
 def _event_time(event: dict[str, Any]) -> datetime | None:

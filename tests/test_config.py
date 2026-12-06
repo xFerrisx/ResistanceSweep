@@ -24,6 +24,7 @@ def test_default_backtest_config() -> None:
     assert settings.long_confirmation_mode == "break_high"
     assert settings.lower_wick_body_mult == 2.0
     assert settings.close_position_min == 0.65
+    assert settings.close_position_tolerance == 0.002
 
 
 def test_max_concurrent_positions_env_is_accepted(monkeypatch) -> None:

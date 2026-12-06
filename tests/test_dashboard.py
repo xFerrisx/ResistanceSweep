@@ -171,6 +171,50 @@ def test_dashboard_status_logs_and_reports(tmp_path) -> None:
     assert "markdown" in content_type
 
 
+def test_dashboard_clear_logs_hides_old_events_but_retains_audit_file(tmp_path) -> None:
+    settings = make_settings(tmp_path)
+    write_logs(tmp_path)
+    service = DashboardService(
+        settings=settings,
+        state_path=settings.resolved_state_file(),
+        log_path=settings.resolved_log_file(),
+        report_dir=settings.resolved_report_dir(),
+    )
+    assert service.logs(100)["count"] == 3
+
+    result = service.clear_logs()
+    assert result["audit_log_retained"] is True
+    assert service.clear_marker_path().exists()
+    assert service.logs(100)["count"] == 0
+
+    newer = datetime.now(UTC) + timedelta(seconds=1)
+    with (tmp_path / "bot.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "ts": newer.isoformat(),
+                    "level": "INFO",
+                    "event": "scan_cycle",
+                    "message": "new event after clear",
+                    "symbol": "ETH/USDT:USDT",
+                }
+            )
+            + "\n"
+        )
+    events = service.logs(100)
+    assert events["count"] == 1
+    assert events["events"][0]["event"] == "scan_cycle"
+
+    # A fresh dashboard instance honors the persisted watermark.
+    fresh = DashboardService(
+        settings=settings,
+        state_path=settings.resolved_state_file(),
+        log_path=settings.resolved_log_file(),
+        report_dir=settings.resolved_report_dir(),
+    )
+    assert fresh.logs(100)["count"] == 1
+
+
 def test_dashboard_status_stale_and_stopped(tmp_path) -> None:
     settings = make_settings(tmp_path)
     store = make_state(tmp_path)
@@ -222,5 +266,14 @@ def test_dashboard_http_server_serves_assets_and_apis(tmp_path) -> None:
         ) as response:
             report = json.loads(response.read())
         assert report["overall"]["net_pnl"] == 10.0
+
+        request = urllib.request.Request(f"{base}/api/logs/clear", method="POST")
+        with urllib.request.urlopen(request, timeout=5) as response:
+            cleared = json.loads(response.read())
+        assert cleared["audit_log_retained"] is True
+        with urllib.request.urlopen(f"{base}/api/logs?limit=10", timeout=5) as response:
+            logs_after = json.loads(response.read())
+        assert logs_after["count"] == 0
+        assert logs_after["logs_cleared_at"]
     finally:
         handle.stop()

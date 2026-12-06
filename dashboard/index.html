@@ -84,6 +84,10 @@
       color: var(--amber); background: rgba(251, 191, 36, .07);
       border: 1px solid rgba(251, 191, 36, .25); font-family: var(--mono); font-size: 12px;
     }
+    .banner.risk {
+      color: var(--red); background: rgba(248, 113, 113, .07);
+      border-color: rgba(248, 113, 113, .28);
+    }
     .kpis {
       display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
       gap: 12px; margin-bottom: 16px;
@@ -155,6 +159,8 @@
     .event-panel .panel-body { padding: 0; }
     .filters { display: flex; gap: 5px; flex-wrap: wrap; }
     .filters button { font-size: 10px; padding: 5px 8px; letter-spacing: .4px; }
+    .btn-danger { color: var(--amber); border-color: rgba(251, 191, 36, .28); }
+    .btn-danger:hover { color: var(--red); border-color: rgba(248, 113, 113, .45); background: rgba(248, 113, 113, .06); }
     .log-wrap { max-height: 560px; overflow: auto; }
     table { width: 100%; border-collapse: collapse; }
     th {
@@ -222,6 +228,7 @@
   </header>
 
   <div id="errorBanner" class="banner hidden"></div>
+  <div id="riskBanner" class="banner risk hidden"></div>
 
   <section class="kpis">
     <div class="kpi blue">
@@ -281,6 +288,7 @@
           <button type="button" data-filter="TRADES">TRADES</button>
           <button type="button" data-filter="WARNINGS">WARNINGS/ERRORS</button>
         </div>
+        <button id="clearLogsBtn" type="button" class="btn-danger" title="Hide current feed events; the JSONL audit log is retained">Clear Logs</button>
       </div>
       <div class="panel-body">
         <div class="log-wrap">
@@ -326,6 +334,7 @@
     selectedReport: null,
     reportFormat: "md",
     reportLoaded: false,
+    logsClearedAt: null,
     busy: false,
   };
 
@@ -459,6 +468,23 @@
     if (event.limit_price !== undefined) why.push(`limit=${amount(event.limit_price)}`);
     if (event.stop_price !== undefined) why.push(`stop=${amount(event.stop_price)}`);
     if (event.error) why.push(`error=${event.error}`);
+    const details = event.details || {};
+    if (details.close_position !== undefined) {
+      const limit = details.close_position_limit;
+      why.push(`close_pos=${Number(details.close_position).toFixed(4)}${limit !== undefined ? `/${Number(limit).toFixed(4)}` : ""}`);
+    }
+    if (details.wick_body_ratio !== undefined) {
+      const required = details.wick_body_ratio_required;
+      why.push(`wick/body=${Number(details.wick_body_ratio).toFixed(2)}${required !== undefined ? `/${Number(required).toFixed(2)}` : ""}`);
+    }
+    if (details.sweep_volume_ratio !== undefined) {
+      const required = details.sweep_volume_mult;
+      why.push(`sweep_vol=${Number(details.sweep_volume_ratio).toFixed(2)}${required !== undefined ? `/${Number(required).toFixed(2)}` : ""}`);
+    }
+    if (details.confirmation_volume_ratio !== undefined) {
+      const required = details.break_low_volume_mult ?? details.break_high_volume_mult;
+      why.push(`conf_vol=${Number(details.confirmation_volume_ratio).toFixed(2)}${required !== undefined ? `/${Number(required).toFixed(2)}` : ""}`);
+    }
     if (why.length) bits.push(`<span class="why">${esc(why.join(" · "))}</span>`);
     return bits.join(" ") || '<span class="why">—</span>';
   }
@@ -470,7 +496,10 @@
       .slice()
       .reverse();
     if (!rows.length) {
-      body.innerHTML = `<tr><td colspan="3" class="empty">No events for this filter yet.</td></tr>`;
+      const message = state.logsClearedAt
+        ? `Event feed cleared at ${shortTime(state.logsClearedAt)}. New events will appear here; the JSONL audit log is retained.`
+        : "No events for this filter yet.";
+      body.innerHTML = `<tr><td colspan="3" class="empty">${esc(message)}</td></tr>`;
       return;
     }
     body.innerHTML = rows.map((event) => {
@@ -481,6 +510,29 @@
         <td class="log-detail">${eventDetail(event)}</td>
       </tr>`;
     }).join("");
+  }
+
+  function renderRiskState(status) {
+    const banner = $("riskBanner");
+    const riskState = status.risk_state || {};
+    const kill = riskState.kill_switch_until ? new Date(riskState.kill_switch_until) : null;
+    const cooldown = riskState.cooldown_until ? new Date(riskState.cooldown_until) : null;
+    const messages = [];
+    if (kill && kill.getTime() > Date.now()) {
+      messages.push(`Daily drawdown halt active until ${shortDateTime(kill.toISOString())} — new entries are blocked.`);
+    }
+    if (cooldown && cooldown.getTime() > Date.now()) {
+      messages.push(`Loss-streak cooldown active until ${shortDateTime(cooldown.toISOString())}.`);
+    }
+    if (riskState.reconcile_required) {
+      messages.push("Startup reconciliation requires operator action; new entries are blocked.");
+    }
+    if (!messages.length) {
+      banner.classList.add("hidden");
+      return;
+    }
+    banner.textContent = messages.join(" ");
+    banner.classList.remove("hidden");
   }
 
   function renderKpis(status) {
@@ -630,7 +682,9 @@
   async function refreshStatus() {
     const status = await getJson("/api/status");
     state.status = status;
+    state.logsClearedAt = status.logs_cleared_at || state.logsClearedAt;
     renderHeader(status);
+    renderRiskState(status);
     renderKpis(status);
     renderSymbols(status);
     if (status.recent_events && status.recent_events.length && !state.logs.length) {
@@ -647,7 +701,33 @@
   async function refreshLogs() {
     const data = await getJson("/api/logs?limit=250");
     state.logs = data.events || [];
+    state.logsClearedAt = data.logs_cleared_at || state.logsClearedAt;
     renderLogs();
+  }
+
+  async function clearLogs() {
+    if (!window.confirm("Clear the dashboard event feed? The JSONL audit log stays on disk.")) {
+      return;
+    }
+    const button = $("clearLogsBtn");
+    button.disabled = true;
+    try {
+      const response = await fetch("/api/logs/clear", {
+        method: "POST",
+        cache: "no-store",
+      });
+      if (!response.ok) throw new Error(`clear logs HTTP ${response.status}`);
+      const data = await response.json();
+      state.logs = [];
+      state.logsClearedAt = data.cleared_at || new Date().toISOString();
+      renderLogs();
+      hideError();
+      $("lastUpdated").textContent = shortTime(new Date());
+    } catch (error) {
+      showError(error.message || String(error));
+    } finally {
+      button.disabled = false;
+    }
   }
 
   async function refreshReports() {
@@ -708,6 +788,7 @@
       button.classList.add("active");
       renderLogs();
     });
+    $("clearLogsBtn").addEventListener("click", () => clearLogs());
     $("reportSelect").addEventListener("change", (event) => {
       state.selectedReport = event.target.value;
       updateReportButtons();

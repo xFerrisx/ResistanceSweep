@@ -7,6 +7,7 @@ import pytest
 from strategy import (
     DataValidationError,
     StrategyParams,
+    _suppression_geometry,
     detect_signals,
     latest_confirmed_signal,
     normalize_ohlcv,
@@ -72,9 +73,35 @@ def test_higher_timeframe_trend_filter_blocks_short() -> None:
 def test_suppression_geometry_required() -> None:
     frame, htf = make_frames()
     frame = frame.copy()
-    frame.iloc[414, frame.columns.get_loc("close")] = 101.1  # close at the high
-    signals = detect_signals(frame, htf, StrategyParams(), symbol="X")
+    # Close below the 101 swing (so the sweep is valid) but near the high, which
+    # fails both the long upper wick and low-close suppression guards.
+    frame.iloc[414, frame.columns.get_loc("close")] = 100.9
+    diagnostics: list[dict[str, object]] = []
+    signals = detect_signals(
+        frame,
+        htf,
+        StrategyParams(),
+        symbol="X",
+        diagnostics_sink=diagnostics,
+    )
     assert signals == []
+    assert diagnostics[-1]["outcome"] == "failed_suppression"
+    assert "close_position" in str(diagnostics[-1]["reason"])
+    assert "upper_wick_body_ratio" in str(diagnostics[-1]["reason"])
+
+
+def test_close_position_tolerance_only_absorbs_boundary_noise() -> None:
+    params = StrategyParams()
+    # Close position is 0.3515, just 0.0015 beyond the 0.35 boundary but within
+    # the 0.002 tolerance; the wick guard is comfortably satisfied.
+    accepted, _, body, close_position = _suppression_geometry(100.0, 101.0, 99.0, 99.703, params)
+    assert accepted
+    assert body == pytest.approx(0.297)
+    assert close_position == pytest.approx(0.3515)
+
+    rejected, _, _, close_position = _suppression_geometry(100.0, 101.0, 99.0, 99.71, params)
+    assert not rejected
+    assert close_position > params.close_position_max + params.close_position_tolerance
 
 
 def test_close_must_finish_below_swing_high() -> None:

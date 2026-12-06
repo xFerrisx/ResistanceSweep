@@ -62,8 +62,10 @@ candle:
    body       = abs(close - open)
    range      = high - low
    upper_wick >= 2.0 * body
-   close      <= low + 0.35 * range
+   close_position <= 0.35 + 0.002 tolerance
    ```
+   The tiny `CLOSE_POSITION_TOLERANCE` (default `0.002`, i.e. 0.2% of the
+   candle range) absorbs boundary noise without relaxing the wick/volume guards.
 3. **Confirmation** (`CONFIRMATION_MODE`):
    * `volume_bearish` — sweep volume `>= 1.3 * SMA(volume, 20)` and the next
      closed candle is bearish.
@@ -94,7 +96,7 @@ The long setup mirrors every short rule:
    body       = abs(close - open)
    range      = high - low
    lower_wick >= LOWER_WICK_BODY_MULT * body   # default 2.0
-   (close - low) / range >= CLOSE_POSITION_MIN # default 0.65
+   (close - low) / range >= CLOSE_POSITION_MIN - CLOSE_POSITION_TOLERANCE
    ```
 4. **Bullish confirmation** (`LONG_CONFIRMATION_MODE`, default `break_high`):
    * sweep volume `>= SWEEP_VOLUME_MULT * SMA(volume, 20)`;
@@ -348,6 +350,7 @@ array or comma-separated string.
 | `CONFIRMATION_MODE` | `volume_bearish` | short: `volume_bearish`, `break_low`, `either` |
 | `LOWER_WICK_BODY_MULT` | `2.0` | long rejection wick/body minimum |
 | `CLOSE_POSITION_MIN` | `0.65` | long close must be in top 35% |
+| `CLOSE_POSITION_TOLERANCE` | `0.002` | boundary tolerance (0.2% of range) |
 | `LONG_CONFIRMATION_MODE` | `break_high` | long: `volume_bullish`, `break_high`, `either` |
 | `SWEEP_VOLUME_MULT` | `1.3` | sweep volume / SMA20 (both sides) |
 | `BREAK_LOW_VOLUME_MULT` | `1.0` | short confirmation volume / SMA20 |
@@ -565,9 +568,10 @@ sample range.
 
 ## 8. Local web dashboard
 
-The dashboard is a zero-dependency read-only monitor served by Python's
-`http.server`. It reads the same state file, JSONL log, and report directory as
-the bot and never calls the exchange.
+The dashboard is a zero-dependency monitor served by Python's `http.server`. It
+reads the same state file, JSONL log, and report directory as the bot and never
+calls the exchange or mutates trading state. Its only write is a local log-view
+watermark for Clear Logs; the audit JSONL remains intact.
 
 Standalone:
 
@@ -602,15 +606,25 @@ The UI includes:
 - per-symbol watchlist cards with the latest 15m outcome and live position /
   tracked-order details;
 - a filterable human-readable event feed backed by the structured JSONL log;
+- a **Clear Logs** button beside the event filters. It clears the displayed feed
+  immediately by writing a local watermark (`logs/.dashboard_clear`) and hides
+  older events from subsequent polls. The original JSONL audit log is **not**
+  deleted, so trade/risk history remains available to reports and `report.py`;
 - a Markdown/JSON report selector.
+
+Signal evaluations now include the exact suppression/confirmation guardrail
+values and a human-readable `reason`, so a `failed_suppression` row shows, for
+example, `upper_wick_body_ratio 1.6652 < 2.0000; close_position 0.3990 > 0.3520`
+instead of only the outcome name.
 
 Read-only JSON endpoints:
 
 ```text
-GET /api/status
-GET /api/logs?limit=100
-GET /api/reports
-GET /api/reports/<file>
+GET  /api/status
+GET  /api/logs?limit=100
+POST /api/logs/clear       # hide older events in the dashboard; audit log retained
+GET  /api/reports
+GET  /api/reports/<file>
 ```
 
 The server binds to `127.0.0.1` by default. Changing `DASHBOARD_HOST` to

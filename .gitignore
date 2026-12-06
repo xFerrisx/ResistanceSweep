@@ -11,6 +11,8 @@ state/*.json
 state/*.json.bak
 state/*.tmp
 logs/*.jsonl*
+logs/.dashboard_clear
+logs/.dashboard_clear.tmp
 results/*
 !results/.gitkeep
 reports/*
